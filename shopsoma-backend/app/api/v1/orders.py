@@ -66,12 +66,15 @@ from app.schemas.order import (
 )
 from app.api.dependencies import get_current_active_user, get_optional_user
 from app.schemas.product import (
-    effective_variation_price,
     normalize_color_value,
     unique_variations_by_color,
     unique_variations_by_size,
-    variation_regular_price,
-    variation_sale_price,
+    applied_sale_type,
+    find_size_stock,
+    product_effective_base_price,
+    product_sale_is_active,
+    resolve_variation_pricing,
+    SALE_TYPE_CLEARANCE,
 )
 from app.services.email_service import email_service
 from app.services.vendor_notification_service import VendorNotificationService
@@ -262,6 +265,44 @@ def _resolve_order_currency(order: Order) -> str:
     return latest_payment.currency or "NGN"
 
 
+PROMO_EXCLUDES_SALE_ITEMS_MESSAGE = (
+    "Promo codes can't be used on sale or clearance items"
+)
+
+
+def _with_sale_snapshot(
+    details: dict, sale_type: Optional[str], regular_price: Optional[Decimal]
+) -> dict:
+    """Snapshot the sale applied to an order line into its variant details (SOMA-34).
+
+    The snapshot drives returns eligibility (clearance is final sale) and keeps
+    the original price for reporting without changing order math.
+    """
+    if sale_type:
+        details["sale_type"] = sale_type
+        if regular_price is not None:
+            details["regular_unit_price"] = str(regular_price)
+    return details
+
+
+def resolve_product_unit_price(product: Product) -> dict:
+    """Price a product purchased without a variant (SOMA-34 sale gating)."""
+    unit_price = product_effective_base_price(product)
+    compare_at_price = product.compare_at_price
+    sale_type = (
+        applied_sale_type(product, unit_price, compare_at_price)
+        if compare_at_price is not None
+        else None
+    )
+    details = _with_sale_snapshot({}, sale_type, compare_at_price) if sale_type else None
+    return {"unit_price": unit_price, "sale_type": sale_type, "variant_details": details}
+
+
+def is_final_sale_details(variant_details: Optional[dict]) -> bool:
+    """Whether an order line was bought as clearance (final sale, no returns)."""
+    return bool(variant_details) and (variant_details or {}).get("sale_type") == SALE_TYPE_CLEARANCE
+
+
 async def resolve_order_variant(
     db: AsyncSession, product: Product, variant_id: str
 ) -> dict:
@@ -280,6 +321,7 @@ async def resolve_order_variant(
                 normalize_color_value(variant.size)
             )
         unit_price = variant.price
+        regular_price = None
         if (
             matching_variation is not None
             and (
@@ -289,20 +331,22 @@ async def resolve_order_variant(
                 or matching_variation.inherits_sale_price is True
             )
         ):
-            unit_price = effective_variation_price(
-                matching_variation.price,
-                variation_sale_price(
+            unit_price, regular_price = resolve_variation_pricing(
+                product,
                 matching_variation,
-                product.base_price,
-                parent_has_sale=product.compare_at_price is not None,
-            ),
-                product.base_price,
-                regular_price=variation_regular_price(
-                    matching_variation,
-                    product.base_price,
-                    product.compare_at_price,
-                ),
+                find_size_stock(matching_variation, variant.size),
             )
+        elif (
+            matching_variation is None
+            and product.compare_at_price is not None
+            and unit_price < product.compare_at_price
+        ):
+            if product_sale_is_active(product):
+                regular_price = product.compare_at_price
+            else:
+                # Sale switched off or outside its window (SOMA-34).
+                unit_price = product.compare_at_price
+        sale_type = applied_sale_type(product, unit_price, regular_price)
         variant_stock = (
             variant.stock
             if (product.made_to_order or getattr(variant, "is_available", True))
@@ -314,12 +358,13 @@ async def resolve_order_variant(
             "variant_id": variant.id,
             "unit_price": unit_price,
             "stock": variant_stock,
-            "variant_details": {
+            "sale_type": sale_type,
+            "variant_details": _with_sale_snapshot({
                 "size": variant.size,
                 "color": variant.color,
                 "color_hex": variant.color_hex,
                 "variation_id": str(matching_variation.id) if matching_variation else None,
-            },
+            }, sale_type, regular_price),
             "stock_source": "product_variant",
             "stock_id": variant.id,
         }
@@ -338,18 +383,8 @@ async def resolve_order_variant(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Selected variation for '{product.title}' is not available",
             )
-        unit_price = effective_variation_price(
-            variation.price,
-            variation_sale_price(
-                variation,
-                product.base_price,
-                parent_has_sale=product.compare_at_price is not None,
-            ),
-            product.base_price,
-            regular_price=variation_regular_price(
-                variation, product.base_price, product.compare_at_price
-            ),
-        )
+        unit_price, regular_price = resolve_variation_pricing(product, variation, size_stock)
+        sale_type = applied_sale_type(product, unit_price, regular_price)
         available_stock = size_stock.stock
         if product.made_to_order:
             available_stock = max(available_stock, 999999)
@@ -363,7 +398,8 @@ async def resolve_order_variant(
             "variant_id": None,
             "unit_price": unit_price,
             "stock": available_stock,
-            "variant_details": {
+            "sale_type": sale_type,
+            "variant_details": _with_sale_snapshot({
                 "size": getattr(size_stock.size, "value", str(size_stock.size)),
                 "color": (
                     sole_color.title
@@ -381,7 +417,7 @@ async def resolve_order_variant(
                 ),
                 "size_stock_id": str(size_stock.id),
                 "variation_id": str(variation.id),
-            },
+            }, sale_type, regular_price),
             "stock_source": "size_stock",
             "stock_id": size_stock.id,
         }
@@ -404,18 +440,8 @@ async def resolve_order_variant(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Select a purchasable variant or size stock for this product",
             )
-        unit_price = effective_variation_price(
-            variation.price,
-            variation_sale_price(
-                variation,
-                product.base_price,
-                parent_has_sale=product.compare_at_price is not None,
-            ),
-            product.base_price,
-            regular_price=variation_regular_price(
-                variation, product.base_price, product.compare_at_price
-            ),
-        )
+        unit_price, regular_price = resolve_variation_pricing(product, variation)
+        sale_type = applied_sale_type(product, unit_price, regular_price)
         available_stock = product.total_stock
         if product.made_to_order:
             available_stock = max(available_stock, 999999)
@@ -423,12 +449,13 @@ async def resolve_order_variant(
             "variant_id": None,
             "unit_price": unit_price,
             "stock": available_stock,
-            "variant_details": {
+            "sale_type": sale_type,
+            "variant_details": _with_sale_snapshot({
                 "size": variation.title if str(getattr(variation, "type", "color")).casefold() == "size" else None,
                 "color": None if str(getattr(variation, "type", "color")).casefold() == "size" else variation.title,
                 "color_hex": variation.color_hex,
                 "variation_id": str(variation.id),
-            },
+            }, sale_type, regular_price),
             "stock_source": "product",
             "stock_id": product.id,
         }
@@ -788,6 +815,7 @@ async def review_order(
     # Collect and validate items
     items_details = []
     subtotal = Decimal("0.00")
+    promo_eligible_subtotal = Decimal("0.00")
     requested_by_subject: dict[tuple[str, UUID], int] = {}
 
     for item in review_data.items:
@@ -828,9 +856,11 @@ async def review_order(
 
         # Get variant if specified
         variant_id_for_response = None
-        unit_price = product.base_price
+        base_pricing = resolve_product_unit_price(product)
+        unit_price = base_pricing["unit_price"]
+        line_sale_type = base_pricing["sale_type"]
         stock = product.total_stock
-        variant_details = None
+        variant_details = base_pricing["variant_details"]
         stock_source = "product"
         stock_id = product.id
 
@@ -842,6 +872,7 @@ async def review_order(
             unit_price = resolved_variant["unit_price"]
             stock = resolved_variant["stock"]
             variant_details = resolved_variant["variant_details"]
+            line_sale_type = resolved_variant.get("sale_type")
             stock_source = resolved_variant["stock_source"]
             stock_id = resolved_variant["stock_id"]
 
@@ -864,6 +895,9 @@ async def review_order(
         )
         item_subtotal = unit_price_decimal * Decimal(item.quantity)
         subtotal += item_subtotal
+        if not line_sale_type:
+            # Promo codes never discount sale or clearance lines (SOMA-34).
+            promo_eligible_subtotal += item_subtotal
 
         items_details.append(
             {
@@ -932,10 +966,15 @@ async def review_order(
     applied_promo = None
     normalized_promo_code = review_data.promo_code.strip().upper() if review_data.promo_code else None
     if normalized_promo_code:
+        if promo_eligible_subtotal <= 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=PROMO_EXCLUDES_SALE_ITEMS_MESSAGE,
+            )
         promo_eval = await evaluate_promo_code(
             db=db,
             code=normalized_promo_code,
-            subtotal=subtotal,
+            subtotal=promo_eligible_subtotal,
             currency=checkout_currency,
             usd_to_ngn_rate=usd_to_ngn_rate,
             user_id=current_user.id if current_user else None,
@@ -1154,6 +1193,7 @@ async def create_order(
     stock_updates = []
     requested_by_subject: dict[tuple[str, UUID], int] = {}
     subtotal = Decimal("0.00")
+    promo_eligible_subtotal = Decimal("0.00")
 
     for item_data in order_data.items:
         # Get product with vendor
@@ -1188,9 +1228,11 @@ async def create_order(
 
         # Get variant if specified
         order_variant_id = None
-        unit_price = product.base_price
+        base_pricing = resolve_product_unit_price(product)
+        unit_price = base_pricing["unit_price"]
+        line_sale_type = base_pricing["sale_type"]
         stock = product.total_stock
-        variant_details = None
+        variant_details = base_pricing["variant_details"]
         stock_source = "product"
         stock_id = product.id
 
@@ -1202,6 +1244,7 @@ async def create_order(
             unit_price = resolved_variant["unit_price"]
             stock = resolved_variant["stock"]
             variant_details = resolved_variant["variant_details"]
+            line_sale_type = resolved_variant.get("sale_type")
             stock_source = resolved_variant["stock_source"]
             stock_id = resolved_variant["stock_id"]
 
@@ -1224,6 +1267,9 @@ async def create_order(
         )
         item_subtotal = unit_price_decimal * Decimal(item_data.quantity)
         subtotal += item_subtotal
+        if not line_sale_type:
+            # Promo codes never discount sale or clearance lines (SOMA-34).
+            promo_eligible_subtotal += item_subtotal
 
         # Snapshot vendor commission percentage at order creation so historical payouts stay stable.
         commission_rate = get_vendor_commission_rate(product.vendor)
@@ -1340,10 +1386,15 @@ async def create_order(
     applied_promo_id = None
     applied_promo_code = order_data.promo_code.strip().upper() if order_data.promo_code else None
     if applied_promo_code:
+        if promo_eligible_subtotal <= 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=PROMO_EXCLUDES_SALE_ITEMS_MESSAGE,
+            )
         promo_eval = await evaluate_promo_code(
             db=db,
             code=applied_promo_code,
-            subtotal=subtotal,
+            subtotal=promo_eligible_subtotal,
             currency=checkout_currency,
             usd_to_ngn_rate=usd_to_ngn_rate,
             user_id=current_user.id if current_user else None,

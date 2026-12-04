@@ -523,6 +523,13 @@ async def create_user_return(
     if not order_item:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order item not found")
 
+    if (order_item.variant_details or {}).get("sale_type") == "clearance":
+        # Clearance purchases are final sale (SOMA-34).
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Clearance items are final sale and can't be returned",
+        )
+
     return_number = f"RET-{uuid.uuid4().hex[:8].upper()}"
     existing = await db.execute(select(Return).where(Return.return_number == return_number))
     while existing.scalar_one_or_none() is not None:

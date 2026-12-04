@@ -1079,6 +1079,7 @@ async def list_products(
     max_price: Optional[float] = Query(None, ge=0),
     is_featured: Optional[bool] = None,
     in_stock: Optional[bool] = None,
+    on_sale: Optional[bool] = Query(None, description="Only products with a live sale or clearance price"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
     sort_by: str = Query(default="created_at", pattern="^(created_at|title|base_price|orders_count|views_count)$"),
@@ -1176,6 +1177,10 @@ async def list_products(
     # Vendor filter
     if vendor_id:
         filters.append(Product.vendor_id == vendor_id)
+
+    # Sale section (SOMA-34)
+    if on_sale:
+        filters.append(active_sale_filter(datetime.now(timezone.utc)))
 
     # Price range
     if min_price is not None:
@@ -2354,3 +2359,49 @@ async def moderate_product(
     product = result.scalar_one()
 
     return product
+
+
+# ============================================================================
+# Sale settings (SOMA-34) - live immediately, no re-moderation
+# ============================================================================
+
+from app.schemas.product_sale import ProductSaleSettingsResponse, ProductSaleUpdate  # noqa: E402
+from app.services.product_sale import (  # noqa: E402
+    active_sale_filter,
+    build_sale_settings,
+    load_product_for_sale,
+    update_product_sale,
+)
+
+
+@router.get("/{product_id}/sale", response_model=ProductSaleSettingsResponse)
+async def get_vendor_product_sale(
+    product_id: UUID,
+    vendor: Vendor = Depends(get_completed_vendor),
+    db: AsyncSession = Depends(get_db),
+):
+    """Sale settings for one of the vendor's products."""
+    product = await load_product_for_sale(db, product_id)
+    if product.vendor_id != vendor.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to access this product")
+    return build_sale_settings(product)
+
+
+@router.put("/{product_id}/sale", response_model=ProductSaleSettingsResponse)
+async def update_vendor_product_sale(
+    product_id: UUID,
+    payload: ProductSaleUpdate,
+    vendor: Vendor = Depends(get_completed_vendor),
+    db: AsyncSession = Depends(get_db),
+):
+    """Update sale settings and size sale prices.
+
+    Sale-only changes go live straight away and keep the product's current
+    moderation status; every change is recorded in the audit log.
+    """
+    product = await load_product_for_sale(db, product_id)
+    if product.vendor_id != vendor.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to update this product")
+    return await update_product_sale(
+        db, product, payload, actor_user_id=vendor.user_id, actor_role="vendor"
+    )

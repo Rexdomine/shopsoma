@@ -85,7 +85,19 @@ export interface Product {
   variants?: ProductVariant[];
   variations?: Variation[];
   images?: ProductImage[];
+  // Sale controls (SOMA-34). `sale_active`, `is_on_sale` and the display
+  // prices are derived by the API from the switch, window and sale prices.
+  sale_enabled?: boolean;
+  sale_type?: SaleType;
+  sale_starts_at?: string | null;
+  sale_ends_at?: string | null;
+  sale_active?: boolean;
+  is_on_sale?: boolean;
+  display_price?: number | null;
+  display_compare_at_price?: number | null;
 }
+
+export type SaleType = 'sale' | 'clearance';
 
 export interface ProductVariant {
   id: string;
@@ -95,6 +107,8 @@ export interface ProductVariant {
   color_hex?: string;
   price: number;
   compare_at_price?: number;
+  // 'sale' or 'clearance' when `price` is a live sale price (SOMA-34).
+  sale_type?: SaleType | null;
   stock: number;
   sku?: string;
   is_available: boolean;
@@ -135,6 +149,7 @@ export interface SizeStock {
   variation_id?: string;
   size: 'XXS' | 'XS' | 'S' | 'M' | 'L' | 'XL' | 'XXL' | 'XXXL' | 'One/Size' | string;
   stock: number;
+  sale_price?: number | null;
   created_at?: string;
   updated_at?: string;
 }
@@ -298,4 +313,60 @@ export interface OrderListResponse {
   page: number;
   page_size: number;
   total_pages: number;
+}
+
+
+// ============================================================================
+// Product sale settings (SOMA-34)
+// ============================================================================
+
+export interface SaleSizeSettings {
+  size_stock_id: string;
+  size: string;
+  stock: number;
+  sale_price: number | string | null;
+  effective_price: number | string;
+}
+
+export interface SaleVariationSettings {
+  id: string;
+  title: string;
+  type: string;
+  color_hex?: string | null;
+  is_active: boolean;
+  regular_price: number | string;
+  colour_sale_price?: number | string | null;
+  sizes: SaleSizeSettings[];
+}
+
+export interface ProductSaleChange {
+  id: string;
+  changed_at: string;
+  changed_by_user_id?: string | null;
+  actor_role?: 'vendor' | 'admin' | string | null;
+  old_values: Record<string, unknown>;
+  new_values: Record<string, unknown>;
+}
+
+export interface ProductSaleSettings {
+  product_id: string;
+  currency: 'NGN' | 'USD';
+  product_type: 'single' | 'variable' | string;
+  base_price: number | string;
+  compare_at_price?: number | string | null;
+  sale_enabled: boolean;
+  sale_type: SaleType;
+  sale_starts_at?: string | null;
+  sale_ends_at?: string | null;
+  sale_active: boolean;
+  variations: SaleVariationSettings[];
+  recent_changes: ProductSaleChange[];
+}
+
+export interface ProductSaleUpdatePayload {
+  sale_enabled: boolean;
+  sale_type: SaleType;
+  sale_starts_at: string | null;
+  sale_ends_at: string | null;
+  size_prices: { size_stock_id: string; sale_price: number | null }[];
 }

@@ -5255,3 +5255,43 @@ async def websocket_endpoint(websocket):
             await websocket.send_text(f"Message received: {data}")
     except Exception:
         await websocket.close()
+
+
+# ============================================================================
+# Product sale settings (SOMA-34)
+# ============================================================================
+
+from app.schemas.product_sale import ProductSaleSettingsResponse, ProductSaleUpdate  # noqa: E402
+from app.services.product_sale import (  # noqa: E402
+    build_sale_settings,
+    load_product_for_sale,
+    recent_sale_changes,
+    update_product_sale,
+)
+
+
+@router.get("/products/{product_id}/sale", response_model=ProductSaleSettingsResponse)
+async def get_admin_product_sale(
+    product_id: UUID,
+    current_admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Sale settings plus recent sale changes made by the vendor or admins."""
+    product = await load_product_for_sale(db, product_id)
+    return build_sale_settings(product, await recent_sale_changes(db, product.id))
+
+
+@router.put("/products/{product_id}/sale", response_model=ProductSaleSettingsResponse)
+async def update_admin_product_sale(
+    product_id: UUID,
+    payload: ProductSaleUpdate,
+    current_admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Update sale settings for any product without changing moderation status."""
+    product = await load_product_for_sale(db, product_id)
+    settings_response = await update_product_sale(
+        db, product, payload, actor_user_id=current_admin.id, actor_role="admin"
+    )
+    settings_response.recent_changes = await recent_sale_changes(db, product.id)
+    return settings_response

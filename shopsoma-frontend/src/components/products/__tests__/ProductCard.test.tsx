@@ -424,3 +424,64 @@ describe('ProductCard pricing resolution', () => {
     expect(addBtn).toBeEnabled();
   });
 });
+
+describe('ProductCard sale display (SOMA-34)', () => {
+  const baseProduct: Product = {
+    id: 'prod-gloria-wrap',
+    vendor_id: 'vendor-1',
+    title: 'Wrap dress',
+    vendor_name: 'GLORIA & CO',
+    base_price: 300,
+    currency: 'USD',
+    status: 'active',
+    product_type: 'variable',
+    inventory_quantity: 4,
+    total_stock: 4,
+    is_featured: false,
+    made_to_order: false,
+    views_count: 0,
+    orders_count: 0,
+    moderation_status: 'approved',
+    images: [],
+    variations: [
+      { id: 'var-black', title: 'Black', type: 'color', images: [], size_stocks: [] },
+    ],
+    variants: [
+      { id: 'ss-l', product_id: 'prod-gloria-wrap', size: 'L', color: 'Black', price: 300, stock: 2, is_available: true },
+      { id: 'ss-m', product_id: 'prod-gloria-wrap', size: 'M', color: 'Black', price: 200, compare_at_price: 300, sale_type: 'clearance', stock: 2, is_available: true },
+    ],
+    created_at: '2026-12-01T00:00:00Z',
+    updated_at: '2026-12-01T00:00:00Z',
+  };
+
+  it('shows the clearance badge and the server-resolved sale price', () => {
+    render(
+      <MemoryRouter>
+        <ProductCard
+          product={{
+            ...baseProduct,
+            is_on_sale: true,
+            sale_type: 'clearance',
+            display_price: 200,
+            display_compare_at_price: 300,
+          }}
+        />
+      </MemoryRouter>
+    );
+
+    expect(screen.getByTestId('sale-badge')).toHaveTextContent('Clearance');
+    expect(screen.getByText('$200')).toBeInTheDocument();
+    expect(screen.getByText('$300')).toHaveClass('line-through');
+  });
+
+  it('shows no badge when the product is not on sale', () => {
+    render(
+      <MemoryRouter>
+        <ProductCard product={{ ...baseProduct, is_on_sale: false, display_price: 300, display_compare_at_price: null }} />
+      </MemoryRouter>
+    );
+
+    expect(screen.queryByTestId('sale-badge')).not.toBeInTheDocument();
+    expect(screen.getByText('$300')).not.toHaveClass('line-through');
+  });
+});

@@ -25,12 +25,14 @@ from app.schemas.product import (
     is_color_variation_type,
     ProductResponse,
     ProductVariantResponse,
-    effective_variation_price,
     normalize_color_value,
     unique_variations_by_color,
     unique_variations_by_size,
-    variation_regular_price,
-    variation_sale_price,
+    applied_sale_type,
+    find_size_stock,
+    product_effective_base_price,
+    product_sale_is_active,
+    resolve_variation_pricing,
 )
 from app.api.dependencies import get_optional_user
 from app.models.user import User
@@ -88,39 +90,32 @@ def resolve_variant_response(
                 or variation.inherits_price is True
                 or variation.inherits_sale_price is True
             ):
-                regular_price = variation_regular_price(
-                    variation, product.base_price, getattr(product, "compare_at_price", None)
-                )
-                response.price = effective_variation_price(
-                    variation.price,
-                    variation_sale_price(
-                    variation,
-                    product.base_price,
-                    parent_has_sale=product.compare_at_price is not None,
-                ),
-                    product.base_price,
-                    regular_price=regular_price,
+                response.price, regular_price = resolve_variation_pricing(
+                    product, variation, find_size_stock(variation, variant.size)
                 )
                 response.compare_at_price = (
                     regular_price if response.price < regular_price else None
                 )
+            elif (
+                variation is None
+                and getattr(product, "compare_at_price", None) is not None
+                and response.price < product.compare_at_price
+            ):
+                if product_sale_is_active(product):
+                    response.compare_at_price = product.compare_at_price
+                else:
+                    # Sale switched off or outside its window (SOMA-34).
+                    response.price = product.compare_at_price
+                    response.compare_at_price = None
+            response.sale_type = applied_sale_type(
+                product, response.price, response.compare_at_price
+            )
             return response
 
     # Fallback to vendor variations/size stocks
     for variation in product.variations or []:
-        regular_price = variation_regular_price(
-            variation, product.base_price, getattr(product, "compare_at_price", None)
-        )
-        base_price = effective_variation_price(
-            variation.price,
-            variation_sale_price(
-                    variation,
-                    product.base_price,
-                    parent_has_sale=product.compare_at_price is not None,
-                ),
-            product.base_price,
-            regular_price=regular_price,
-        )
+        base_price, regular_price = resolve_variation_pricing(product, variation)
+        variation_compare_at = regular_price if base_price < regular_price else None
 
         if str(variation.id) == str(variant_id):
             if product.variants or (variation.is_active and bool(variation.size_stocks)):
@@ -133,6 +128,8 @@ def resolve_variant_response(
                 "color": None if str(getattr(variation, "type", "color")).casefold() == "size" else variation.title,
                 "color_hex": variation.color_hex,
                 "price": base_price,
+                "compare_at_price": variation_compare_at,
+                "sale_type": applied_sale_type(product, base_price, regular_price),
                 "stock": bare_stock,
                 "sku": None,
                 "is_available": bool(variation.is_active)
@@ -161,13 +158,18 @@ def resolve_variant_response(
                     if not is_color_variation_type(getattr(variation, "type", "color"))
                     else variation.color_hex
                 )
+                size_price, size_regular = resolve_variation_pricing(
+                    product, variation, size_stock
+                )
                 return ProductVariantResponse.model_validate({
                     "id": size_stock.id,
                     "product_id": product.id,
                     "size": getattr(size_stock.size, "value", str(size_stock.size)),
                     "color": size_color,
                     "color_hex": size_color_hex,
-                    "price": base_price,
+                    "price": size_price,
+                    "compare_at_price": size_regular if size_price < size_regular else None,
+                    "sale_type": applied_sale_type(product, size_price, size_regular),
                     "stock": size_stock.stock,
                     "sku": None,
                     "is_available": bool(variation.is_active)
@@ -219,7 +221,7 @@ def resolve_cart_purchase_option(
             return None
         return {
             "normalized_variant_id": None,
-            "price": float(product.base_price),
+            "price": float(product_effective_base_price(product)),
             "stock": int(product.total_stock or 0),
             "is_available": True if product.made_to_order else int(product.total_stock or 0) > 0,
             "stock_source": "product",
@@ -231,7 +233,7 @@ def resolve_cart_purchase_option(
             return None
         return {
             "normalized_variant_id": None,
-            "price": float(product.base_price),
+            "price": float(product_effective_base_price(product)),
             "stock": int(product.total_stock or 0),
             "is_available": True if product.made_to_order else int(product.total_stock or 0) > 0,
             "stock_source": "product",
