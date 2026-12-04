@@ -244,12 +244,50 @@ async def recent_sale_changes(
 def active_sale_filter(now: datetime):
     """SQL filter for products with a live sale (storefront Sale section).
 
-    Mirrors ``product_sale_is_active`` plus the existence of at least one
-    configured sale price (compare-at, colour-level or size-level).
+    Mirrors ``product_sale_is_active`` and the storefront price resolution in
+    ``resolve_variation_pricing``: a product is listed only when something it
+    sells is actually discounted, i.e.
+      * a product without active variations whose compare-at price is above
+        its base price, or
+      * an active variation whose effective sale price (explicit or inherited)
+        is below its regular price, or
+      * an active variation with a size sale price below the variation's
+        regular price.
+    A product-level compare-at price that every variation overrides with its
+    own price is therefore NOT a sale.
     """
-    from sqlalchemy import and_, or_
+    from sqlalchemy import and_, case, func, or_
 
     from app.models.product import SizeStock
+
+    # Variation regular price (``variation_regular_price``).
+    regular_price = case(
+        (
+            or_(
+                Variation.inherits_price.is_(True),
+                and_(Variation.inherits_price.is_(None), Variation.price.is_(None)),
+            ),
+            func.coalesce(Product.compare_at_price, Product.base_price),
+        ),
+        else_=func.coalesce(Variation.price, Product.base_price),
+    )
+    # Variation sale price (``variation_sale_price``); NULL means no sale.
+    colour_sale_price = case(
+        (
+            Variation.inherits_sale_price.is_(True),
+            case(
+                (Product.compare_at_price.isnot(None), Product.base_price),
+                else_=None,
+            ),
+        ),
+        (Variation.sale_price.isnot(None), Variation.sale_price),
+        (
+            and_(Variation.inherits_sale_price.is_(None), Variation.price.is_(None)),
+            Product.base_price,
+        ),
+        else_=None,
+    )
+    active_variation = Variation.is_active.is_(True)
 
     return and_(
         Product.sale_enabled.is_(True),
@@ -257,16 +295,26 @@ def active_sale_filter(now: datetime):
         or_(Product.sale_ends_at.is_(None), Product.sale_ends_at > now),
         or_(
             and_(
+                ~Product.variations.any(active_variation),
                 Product.compare_at_price.isnot(None),
                 Product.compare_at_price > Product.base_price,
             ),
             Product.variations.any(
-                and_(Variation.is_active.is_(True), Variation.sale_price.isnot(None))
+                and_(
+                    active_variation,
+                    colour_sale_price > 0,
+                    colour_sale_price < regular_price,
+                )
             ),
             Product.variations.any(
                 and_(
-                    Variation.is_active.is_(True),
-                    Variation.size_stocks.any(SizeStock.sale_price.isnot(None)),
+                    active_variation,
+                    Variation.size_stocks.any(
+                        and_(
+                            SizeStock.sale_price > 0,
+                            SizeStock.sale_price < regular_price,
+                        )
+                    ),
                 )
             ),
         ),

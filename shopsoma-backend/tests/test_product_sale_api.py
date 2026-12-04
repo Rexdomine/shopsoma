@@ -332,3 +332,101 @@ async def test_clearance_items_cannot_be_returned_but_sale_items_can(
         headers=customer_user["headers"],
     )
     assert allowed.status_code == 201, allowed.text
+
+
+@pytest.mark.asyncio
+async def test_on_sale_listing_ignores_prices_that_are_not_real_discounts(
+    client: AsyncClient, db_session: AsyncSession, vendor_user
+):
+    """Regression (SOMA-34 staging QA): only genuinely discounted products are listed."""
+    vendor_id = vendor_user["vendor"].id
+
+    # Product-level compare-at price overridden by every colour's own price.
+    overridden = Product(
+        id=uuid.uuid4(),
+        vendor_id=vendor_id,
+        title="Overridden compare-at",
+        base_price=Decimal("40000.00"),
+        compare_at_price=Decimal("45000.00"),
+        currency="NGN",
+        total_stock=4,
+        product_type=ProductType.VARIABLE,
+        status=ProductStatus.ACTIVE,
+        moderation_status=ModerationStatus.APPROVED,
+    )
+    db_session.add(overridden)
+    await db_session.flush()
+    for title in ("Teal", "Gold"):
+        db_session.add(
+            Variation(
+                id=uuid.uuid4(),
+                product_id=overridden.id,
+                title=title,
+                type="color",
+                price=Decimal("40000.00"),
+                images=[],
+                is_active=True,
+            )
+        )
+
+    # Colour sale price equal to the regular price is not a discount.
+    equal_sale, equal_variation, _, _ = await _variable_product(
+        db_session, vendor_id, title="Colour sale equals regular"
+    )
+    equal_variation.sale_price = Decimal("30000.00")
+
+    # Real discounts that must stay listed.
+    single = Product(
+        id=uuid.uuid4(),
+        vendor_id=vendor_id,
+        title="Single with compare-at",
+        base_price=Decimal("20000.00"),
+        compare_at_price=Decimal("30000.00"),
+        currency="NGN",
+        total_stock=2,
+        status=ProductStatus.ACTIVE,
+        moderation_status=ModerationStatus.APPROVED,
+    )
+    db_session.add(single)
+    colour_sale, colour_variation, _, _ = await _variable_product(
+        db_session, vendor_id, title="Real colour sale"
+    )
+    colour_variation.sale_price = Decimal("25000.00")
+    inherited = Product(
+        id=uuid.uuid4(),
+        vendor_id=vendor_id,
+        title="Inherited compare-at",
+        base_price=Decimal("20000.00"),
+        compare_at_price=Decimal("30000.00"),
+        currency="NGN",
+        total_stock=2,
+        product_type=ProductType.VARIABLE,
+        status=ProductStatus.ACTIVE,
+        moderation_status=ModerationStatus.APPROVED,
+    )
+    db_session.add(inherited)
+    await db_session.flush()
+    db_session.add(
+        Variation(
+            id=uuid.uuid4(),
+            product_id=inherited.id,
+            title="Black",
+            type="color",
+            price=None,
+            inherits_price=True,
+            inherits_sale_price=True,
+            images=[],
+            is_active=True,
+        )
+    )
+    await db_session.commit()
+
+    response = await client.get("/api/v1/products", params={"on_sale": "true", "page_size": 100})
+    assert response.status_code == 200, response.text
+    listed = {p["id"]: p for p in response.json()["products"]}
+
+    assert str(overridden.id) not in listed
+    assert str(equal_sale.id) not in listed
+    assert {str(single.id), str(colour_sale.id), str(inherited.id)} <= set(listed)
+    # Every listed product really is on sale in the storefront response.
+    assert all(product["is_on_sale"] for product in listed.values())
