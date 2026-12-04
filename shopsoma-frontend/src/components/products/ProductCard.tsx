@@ -8,6 +8,7 @@ import { useCartStore } from '../../store/cartStore';
 import { formatPriceWithConversion } from '../../utils/pricing';
 import { hasSolidColorHex } from '../../utils/colorDisplay';
 import { getProductImageSources } from '../../utils/productImages';
+import SaleBadge from './SaleBadge';
 
 interface ProductCardProps {
   product: Product;
@@ -72,13 +73,21 @@ export default function ProductCard({
   };
 
   const isSingleProduct = !product.variations || product.variations.length === 0;
-  const displayPrice = (isSingleProduct && product.base_price != null)
-    ? product.base_price
-    : (product.variants?.[0]?.price || product.base_price);
-  const comparePrice = (isSingleProduct && product.compare_at_price != null)
-    ? product.compare_at_price
-    : product.variants?.[0]?.compare_at_price;
-  const hasDiscount = Boolean(comparePrice && comparePrice > displayPrice);
+  // SOMA-34: the API resolves the live storefront price (sale switch, window
+  // and size-level sale prices). Fall back to the legacy derivation otherwise.
+  const hasServerDisplayPrice = product.display_price != null;
+  const displayPrice = hasServerDisplayPrice
+    ? Number(product.display_price)
+    : (isSingleProduct && product.base_price != null)
+      ? product.base_price
+      : (product.variants?.[0]?.price || product.base_price);
+  const comparePrice = hasServerDisplayPrice
+    ? (product.display_compare_at_price != null ? Number(product.display_compare_at_price) : undefined)
+    : (isSingleProduct && product.compare_at_price != null)
+      ? product.compare_at_price
+      : product.variants?.[0]?.compare_at_price;
+  const hasDiscount = Boolean(comparePrice && Number(comparePrice) > Number(displayPrice));
+  const showSaleBadge = Boolean(product.is_on_sale);
 
   const resolveVariant = (): ProductVariant => {
     const variants = product.variants || [];
@@ -195,12 +204,15 @@ export default function ProductCard({
     >
       {/* Image Container */}
       <div className="relative overflow-hidden aspect-[3/4] mb-3 sm:mb-4 bg-gray-100">
-        {/* Made to Order Badge - Top Left */}
-        {product.made_to_order && (
-          <div className="absolute top-2 sm:top-3 left-2 sm:left-3 z-20">
-            <span className="px-1.5 sm:px-2 py-0.5 sm:py-1 bg-blue-600 text-white text-[9px] sm:text-[10px] font-serif uppercase tracking-[0.15em] rounded shadow-md">
-              MADE TO ORDER
-            </span>
+        {/* Made to Order / Sale Badges - Top Left */}
+        {(product.made_to_order || showSaleBadge) && (
+          <div className="absolute top-2 sm:top-3 left-2 sm:left-3 z-20 flex flex-col items-start gap-1">
+            {showSaleBadge && <SaleBadge saleType={product.sale_type} />}
+            {product.made_to_order && (
+              <span className="px-1.5 sm:px-2 py-0.5 sm:py-1 bg-blue-600 text-white text-[9px] sm:text-[10px] font-serif uppercase tracking-[0.15em] rounded shadow-md">
+                MADE TO ORDER
+              </span>
+            )}
           </div>
         )}
 

@@ -10,6 +10,7 @@ import { useToast } from '../../hooks/useToast';
 import ToastContainer from '../../components/ui/ToastContainer';
 import type { Category, Product } from '../../types';
 import ProductVariationsManager from '../../components/product/ProductVariationsManager';
+import ProductSaleManager from '../../components/product/ProductSaleManager';
 
 function resolveCategoryLineage(
   targetId: string,
@@ -696,6 +697,9 @@ export default function AdminProductEdit() {
               }}
             />
           )}
+
+          {/* Sale & Clearance (SOMA-34) */}
+          {id && product && <ProductSaleManager productId={id} mode="admin" />}
 
           {/* Product Status & Settings */}
           <div className="bg-white rounded-xl border border-gray-200 shadow-sm">

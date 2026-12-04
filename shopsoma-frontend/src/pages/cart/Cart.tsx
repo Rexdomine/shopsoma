@@ -8,6 +8,8 @@ import type { Product, ProductVariant } from '../../types';
 import type { CartItem, CartValidationItem } from '../../types/cart';
 import { IMAGE_CONFIG, ROUTES } from '../../config/constants';
 import ProductCard from '../../components/products/ProductCard';
+import SaleBadge, { FINAL_SALE_NOTICE } from '../../components/products/SaleBadge';
+import { cartItemSaleType, isFinalSaleItem } from '../../utils/sale';
 import { useCartStore } from '../../store/cartStore';
 import { useWishlistActions } from '../../hooks/useWishlistActions';
 import EditVariantModal from '../../components/modals/EditVariantModal';
@@ -267,6 +269,14 @@ export default function Cart() {
                           <p>Size: {item.variant.size}</p>
                           <p>Color: {item.variant.color}</p>
                         </div>
+                        {cartItemSaleType(item) && (
+                          <div className="flex flex-wrap items-center gap-2" data-testid="cart-sale-line">
+                            <SaleBadge saleType={cartItemSaleType(item)} />
+                            {isFinalSaleItem(item) && (
+                              <span className="text-xs font-medium text-amber-800">{FINAL_SALE_NOTICE}</span>
+                            )}
+                          </div>
+                        )}
                         {activeIssue && (
                           <p
                             role="alert"

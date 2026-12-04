@@ -19,6 +19,7 @@ const MenStorefront = lazy(() => import('../pages/products/MenStorefront'));
 const WomenStorefront = lazy(() => import('../pages/products/WomenStorefront'));
 const ShopEditsStorefront = lazy(() => import('../pages/products/ShopEditsStorefront'));
 const NewArrivals = lazy(() => import('../pages/products/NewArrivals'));
+const SaleStorefront = lazy(() => import('../pages/products/SaleStorefront'));
 const PerfumesStorefront = lazy(() => import('../pages/products/PerfumesStorefront'));
 const BagsWalletsStorefront = lazy(() => import('../pages/products/BagsWalletsStorefront'));
 const Designers = lazy(() => import('../pages/designers/Designers'));
@@ -130,6 +131,16 @@ const router = createBrowserRouter([
       <ErrorBoundary>
         <Suspense fallback={<Loading fullScreen message="Loading new arrivals..." />}>
           <NewArrivals />
+        </Suspense>
+      </ErrorBoundary>
+    ),
+  },
+  {
+    path: ROUTES.SALE,
+    element: (
+      <ErrorBoundary>
+        <Suspense fallback={<Loading fullScreen message="Loading sale..." />}>
+          <SaleStorefront />
         </Suspense>
       </ErrorBoundary>
     ),

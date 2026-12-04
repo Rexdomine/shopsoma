@@ -1,11 +1,132 @@
 """
 Product Pydantic schemas for request/response validation
 """
-from typing import Annotated, Optional, List, Any
-from datetime import datetime
+from typing import Annotated, Optional, List, Any, Tuple
+from datetime import datetime, timezone
 from decimal import Decimal
 from uuid import UUID
 from pydantic import BaseModel, Field, field_validator, model_validator, ConfigDict
+
+
+# ============================================================================
+# Sale controls (SOMA-34)
+# ============================================================================
+
+SALE_TYPE_SALE = "sale"
+SALE_TYPE_CLEARANCE = "clearance"
+SALE_TYPES = (SALE_TYPE_SALE, SALE_TYPE_CLEARANCE)
+
+
+def _as_utc(value: Optional[datetime]) -> Optional[datetime]:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
+
+
+def product_sale_is_active(product: Any, now: Optional[datetime] = None) -> bool:
+    """Whether a product's configured sale prices may be applied right now.
+
+    The product's sale switch and optional window gate every sale price on the
+    product: compare-at pricing, variation sale prices and size-level sale
+    prices. Missing attributes default to an always-on sale so legacy rows and
+    lightweight test doubles keep their historical pricing.
+    """
+    if getattr(product, "sale_enabled", True) is False:
+        return False
+    current = _as_utc(now) or datetime.now(timezone.utc)
+    starts_at = _as_utc(getattr(product, "sale_starts_at", None))
+    ends_at = _as_utc(getattr(product, "sale_ends_at", None))
+    if starts_at is not None and current < starts_at:
+        return False
+    if ends_at is not None and current >= ends_at:
+        return False
+    return True
+
+
+def product_sale_type(product: Any) -> str:
+    """Normalized sale type for a product ('sale' or 'clearance')."""
+    value = str(getattr(product, "sale_type", None) or SALE_TYPE_SALE).strip().casefold()
+    return value if value in SALE_TYPES else SALE_TYPE_SALE
+
+
+def product_effective_base_price(product: Any, now: Optional[datetime] = None) -> Decimal:
+    """Purchasable price of a product without variations.
+
+    ``base_price`` is the selling price and ``compare_at_price`` the original
+    price. When the product sale is switched off or outside its window, the
+    original price applies.
+    """
+    base_price = product.base_price
+    compare_at_price = getattr(product, "compare_at_price", None)
+    if (
+        compare_at_price is not None
+        and compare_at_price > base_price
+        and not product_sale_is_active(product, now)
+    ):
+        return compare_at_price
+    return base_price
+
+
+def resolve_variation_pricing(
+    product: Any,
+    variation: Any,
+    size_stock: Any = None,
+    *,
+    now: Optional[datetime] = None,
+    sale_active: Optional[bool] = None,
+) -> Tuple[Decimal, Decimal]:
+    """Return ``(unit_price, regular_price)`` for a variation, optionally for one size.
+
+    A size-level sale price overrides the variation sale price for that size
+    only, and every sale price is ignored while the product sale is inactive.
+    Pass ``sale_active=True`` to preview the configured sale price regardless
+    of the switch/window (vendor and admin settings screens only).
+    """
+    if sale_active is None:
+        sale_active = product_sale_is_active(product, now)
+    compare_at_price = getattr(product, "compare_at_price", None)
+    regular_price = variation_regular_price(variation, product.base_price, compare_at_price)
+    unit_price = effective_variation_price(
+        getattr(variation, "price", None),
+        variation_sale_price(
+            variation,
+            product.base_price,
+            parent_has_sale=compare_at_price is not None,
+            sale_active=sale_active,
+        ),
+        product.base_price,
+        regular_price=regular_price,
+    )
+    size_sale_price = getattr(size_stock, "sale_price", None) if size_stock is not None else None
+    if (
+        sale_active
+        and size_sale_price is not None
+        and Decimal("0") < size_sale_price < regular_price
+    ):
+        unit_price = size_sale_price
+    return unit_price, regular_price
+
+
+def find_size_stock(variation: Any, size: Optional[str]) -> Any:
+    """Return the variation's size-stock row for ``size`` (case-insensitive), if any."""
+    if variation is None or size is None:
+        return None
+    wanted = str(size).strip().casefold()
+    for size_stock in getattr(variation, "size_stocks", None) or []:
+        raw = getattr(size_stock, "size", None)
+        value = getattr(raw, "value", raw)
+        if str(value).strip().casefold() == wanted:
+            return size_stock
+    return None
+
+
+def applied_sale_type(product: Any, unit_price: Decimal, regular_price: Optional[Decimal]) -> Optional[str]:
+    """Sale type actually applied to a purchase line, or None at full price."""
+    if regular_price is None or unit_price >= regular_price:
+        return None
+    return product_sale_type(product)
 
 
 def variation_regular_price(
@@ -26,8 +147,15 @@ def variation_sale_price(
     fallback: Decimal,
     *,
     parent_has_sale: Optional[bool] = None,
+    sale_active: bool = True,
 ) -> Optional[Decimal]:
-    """Resolve an inherited variation sale price from the product base price."""
+    """Resolve an inherited variation sale price from the product base price.
+
+    Returns None whenever the product sale is inactive (switched off or outside
+    its window) so callers fall back to the regular price.
+    """
+    if not sale_active:
+        return None
     if getattr(variation, "inherits_sale_price", None) is True:
         if parent_has_sale is False:
             return None
@@ -392,6 +520,7 @@ class SizeStockResponse(SizeStockBase):
     """Schema for size stock response"""
     id: UUID
     variation_id: UUID
+    sale_price: Optional[Decimal] = None
     created_at: datetime
     updated_at: datetime
 
@@ -547,6 +676,8 @@ class ProductVariantResponse(ProductVariantBase):
     id: UUID
     product_id: UUID
     compare_at_price: Optional[Decimal] = None
+    # 'sale' or 'clearance' when this row's price is a live sale price.
+    sale_type: Optional[str] = None
     created_at: datetime
     updated_at: datetime
 
@@ -715,6 +846,18 @@ class ProductResponse(ProductBase):
     created_at: datetime
     updated_at: datetime
 
+    # Sale controls (SOMA-34). `sale_active` and `is_on_sale` are derived
+    # read-only values; `display_price`/`display_compare_at_price` are the
+    # live storefront price for products without variations.
+    sale_enabled: bool = True
+    sale_type: str = SALE_TYPE_SALE
+    sale_starts_at: Optional[datetime] = None
+    sale_ends_at: Optional[datetime] = None
+    sale_active: bool = False
+    is_on_sale: bool = False
+    display_price: Optional[Decimal] = None
+    display_compare_at_price: Optional[Decimal] = None
+
     # Nested relationships
     variants: List[ProductVariantResponse] = []
     variations: List[VariationResponse] = []
@@ -731,13 +874,21 @@ class ProductResponse(ProductBase):
         This allows frontend to use a single data structure (variants) regardless of
         whether product was created via admin (variants) or vendor (variations).
         """
+        sale_active = product_sale_is_active(self)
+        self.sale_active = sale_active
+
         # If product already has variants, preserve them but merge matching
         # variation pricing so persisted legacy variants expose the same
         # effective and compare-at prices as vendor variation responses.
         if self.variants:
             if not self.variations and self.compare_at_price is not None:
                 for variant in self.variants:
-                    if variant.price < self.compare_at_price:
+                    if not sale_active and variant.price < self.compare_at_price:
+                        # Sale switched off or outside its window: the
+                        # original price is the live price (SOMA-34).
+                        variant.price = self.compare_at_price
+                        variant.compare_at_price = None
+                    elif variant.price < self.compare_at_price:
                         # ProductVariant has no compare-at column. Derive the
                         # variant row's display value from the parent so
                         # a fresh request does not lose the sale metadata.
@@ -781,6 +932,7 @@ class ProductResponse(ProductBase):
                             variation,
                             self.base_price,
                             parent_has_sale=self.compare_at_price is not None,
+                            sale_active=sale_active,
                         ) is None
                         and not (
                             variation.inherits_price is True
@@ -798,6 +950,7 @@ class ProductResponse(ProductBase):
                             variation,
                             self.base_price,
                             parent_has_sale=self.compare_at_price is not None,
+                            sale_active=sale_active,
                         ),
                         self.base_price,
                         regular_price=regular_price,
@@ -814,6 +967,13 @@ class ProductResponse(ProductBase):
                                 variant.stock = ss.stock
                                 variant.is_available = bool(variation.is_active) and (
                                     bool(getattr(self, "made_to_order", False)) or ss.stock > 0
+                                )
+                                size_price, size_regular = resolve_variation_pricing(
+                                    self, variation, ss
+                                )
+                                variant.price = size_price
+                                variant.compare_at_price = (
+                                    size_regular if size_price < size_regular else None
                                 )
                                 break
                     if getattr(variation, "color_hex", None) and not variant.color_hex:
@@ -839,6 +999,7 @@ class ProductResponse(ProductBase):
                             variation,
                             self.base_price,
                             parent_has_sale=self.compare_at_price is not None,
+                            sale_active=sale_active,
                         ),
                         self.base_price,
                         regular_price=regular_price,
@@ -859,6 +1020,9 @@ class ProductResponse(ProductBase):
                         )
                         if inventory_key in existing_inventory:
                             continue
+                        size_price, size_regular = resolve_variation_pricing(
+                            self, variation, size_stock
+                        )
                         self.variants.append(
                             ProductVariantResponse.model_validate(
                                 {
@@ -871,8 +1035,10 @@ class ProductResponse(ProductBase):
                                         if not is_color_variation_type(variation.type)
                                         else variation.color_hex
                                     ),
-                                    "price": variant_price,
-                                    "compare_at_price": compare_at_price,
+                                    "price": size_price,
+                                    "compare_at_price": (
+                                        size_regular if size_price < size_regular else None
+                                    ),
                                     "stock": size_stock.stock,
                                     "sku": None,
                                     "is_available": bool(variation.is_active)
@@ -903,6 +1069,7 @@ class ProductResponse(ProductBase):
                             variation,
                             self.base_price,
                             parent_has_sale=self.compare_at_price is not None,
+                            sale_active=sale_active,
                         ),
                     self.base_price,
                     regular_price=regular_price,
@@ -931,14 +1098,19 @@ class ProductResponse(ProductBase):
                 else:
                     # Create one variant per size in size_stocks
                     for size_stock in variation.size_stocks:
+                        size_price, size_regular = resolve_variation_pricing(
+                            self, variation, size_stock
+                        )
                         variant_dict = {
                             "id": size_stock.id,
                             "product_id": self.id,
                             "size": size_stock.size,
                             "color": None if variation.type.casefold() == "size" else variation.title,
                             "color_hex": variation.color_hex,
-                            "price": variant_price,
-                            "compare_at_price": compare_at_price,
+                            "price": size_price,
+                            "compare_at_price": (
+                                size_regular if size_price < size_regular else None
+                            ),
                             "stock": size_stock.stock,
                             "sku": None,
                             "is_available": bool(variation.is_active)
@@ -954,7 +1126,53 @@ class ProductResponse(ProductBase):
         # Automatically derive total_stock from variations/variants when applicable
         self.total_stock = resolve_product_total_stock(self)
 
+        self._apply_sale_summary(sale_active)
+
         return self
+
+    def _apply_sale_summary(self, sale_active: bool) -> None:
+        """Derive storefront sale display fields (SOMA-34)."""
+        sale_type = product_sale_type(self)
+        self.sale_type = sale_type
+        on_sale_rows = []
+        for variant in self.variants:
+            if (
+                variant.compare_at_price is not None
+                and variant.price is not None
+                and variant.price < variant.compare_at_price
+            ):
+                variant.sale_type = sale_type
+                on_sale_rows.append(variant)
+            else:
+                variant.sale_type = None
+
+        if not self.variations:
+            # Products without variations price from the product itself; any
+            # legacy variant rows may carry stale prices (storefront contract).
+            self.display_price = product_effective_base_price(self)
+            self.display_compare_at_price = (
+                self.compare_at_price
+                if sale_active
+                and self.compare_at_price is not None
+                and self.compare_at_price > self.base_price
+                else None
+            )
+        elif self.variants:
+            # Keep the historical "first option" tile price unless a sale is
+            # live, in which case show the best available sale price.
+            available_sale_rows = [v for v in on_sale_rows if v.is_available] or on_sale_rows
+            if available_sale_rows:
+                cheapest = min(available_sale_rows, key=lambda v: v.price)
+                self.display_price = cheapest.price
+                self.display_compare_at_price = cheapest.compare_at_price
+            else:
+                self.display_price = self.variants[0].price
+                self.display_compare_at_price = None
+        else:
+            self.display_price = self.base_price
+            self.display_compare_at_price = None
+
+        self.is_on_sale = bool(on_sale_rows) or self.display_compare_at_price is not None
 
 
 def resolve_product_total_stock(product: Any) -> int:
@@ -1045,3 +1263,9 @@ class ProductRejectionRequest(BaseModel):
 class ProductFeatureUpdate(BaseModel):
     """Schema for toggling a product's featured status"""
     is_featured: bool = Field(..., description="Whether the product is featured")
+
+
+# Order-line sale snapshot keys written into OrderItem.variant_details (SOMA-34).
+# Internal values: hidden from customer/vendor variant summaries.
+SALE_SNAPSHOT_KEYS = frozenset({"sale_type", "regular_unit_price"})
+CLEARANCE_LINE_LABEL = "Clearance – final sale, no returns"

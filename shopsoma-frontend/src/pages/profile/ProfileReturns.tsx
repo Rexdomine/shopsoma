@@ -8,6 +8,7 @@ import { useAuth } from '../../context/AuthContext';
 import { userService } from '../../services/userService';
 import type { Order as UserOrder } from '../../services/userService';
 import type { ReturnRequest } from '../../services/userService';
+import { isFinalSaleOrderLine } from '../../utils/sale';
 
 type ViewMode = 'list' | 'empty' | 'formStep1' | 'formStep2';
 
@@ -74,7 +75,8 @@ export default function ProfileReturns() {
       setDetails('');
     } catch (error) {
       console.error('Failed to submit return', error);
-      setToastMessage('Failed to submit return request');
+      const detail = (error as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+      setToastMessage(typeof detail === 'string' ? detail : 'Failed to submit return request');
       setToastTone('error');
       setToastVisible(true);
       setTimeout(() => setToastVisible(false), 4000);
@@ -179,7 +181,7 @@ export default function ProfileReturns() {
 
   const parseOrderItems = (
     order: UserOrder & { order_content?: string }
-  ): Array<{ id: string; label: string; image?: string; quantity?: number; amount?: number }> => {
+  ): Array<{ id: string; label: string; image?: string; quantity?: number; amount?: number; finalSale?: boolean }> => {
     const orderItems = (order as any).items as Array<any> | undefined;
     if (Array.isArray(orderItems) && orderItems.length) {
       return orderItems
@@ -189,6 +191,8 @@ export default function ProfileReturns() {
           image: item?.product_image_url || '',
           quantity: item?.quantity || 1,
           amount: item?.subtotal ?? item?.total ?? item?.amount ?? 0,
+          // SOMA-34: clearance lines are final sale and cannot be returned.
+          finalSale: isFinalSaleOrderLine(item?.variant_details),
         }))
         .filter((item) => item.label && item.id);
     }
@@ -211,10 +215,15 @@ export default function ProfileReturns() {
     }
   };
 
-  const productOptions = useMemo(() => {
+  const allOrderItems = useMemo(() => {
     if (!selectedOrder) return [];
     return parseOrderItems(selectedOrder);
   }, [selectedOrder]);
+  const productOptions = useMemo(
+    () => allOrderItems.filter((item) => !item.finalSale),
+    [allOrderItems]
+  );
+  const hasFinalSaleItems = allOrderItems.some((item) => item.finalSale);
 
   useEffect(() => {
     if (!selectedOrderNumber && orderOptions.length) {
@@ -375,8 +384,19 @@ export default function ProfileReturns() {
           defaultValue={selectedProductId}
           onChange={(value) => setSelectedProductId(value)}
           disabled={!productOptions.length}
-          emptyLabel={selectedOrder ? 'No products found' : 'Select an order first'}
+          emptyLabel={
+            selectedOrder
+              ? hasFinalSaleItems
+                ? 'No returnable products in this order'
+                : 'No products found'
+              : 'Select an order first'
+          }
         />
+        {hasFinalSaleItems && (
+          <p className="text-xs text-amber-800" data-testid="final-sale-return-note">
+            Clearance items in this order are final sale and can&apos;t be returned.
+          </p>
+        )}
         <DateField label="Order Date" defaultValue={selectedOrderDate} />
         <div className="flex gap-4 pt-4">
           <button type="button" onClick={() => setMode('list')} className="flex-1 border border-primary text-primary font-semibold rounded-sm py-3 hover:bg-primary hover:text-white transition">

@@ -1,5 +1,5 @@
 import api from './api';
-import type { User, PaginatedResponse, Product, ProductVariant, ProductImage, Category, Variation } from '../types';
+import type { User, PaginatedResponse, Product, ProductVariant, ProductImage, Category, Variation, ProductSaleSettings, ProductSaleUpdatePayload } from '../types';
 import type { CreateProductVariationPayload } from './productService';
 
 export interface AdminProductUpdatePayload {
@@ -356,6 +356,20 @@ export const adminService = {
 
   async updateProductShopEdits(productId: string, shopEdits: string[]): Promise<void> {
     await api.put(`/admin/products/${productId}/shop-edits`, { shop_edits: shopEdits });
+  },
+
+  // Sale settings (SOMA-34): live immediately, includes recent sale changes.
+  async getProductSaleSettings(productId: string): Promise<ProductSaleSettings> {
+    const response = await api.get(`/admin/products/${productId}/sale`);
+    return response.data;
+  },
+
+  async updateProductSaleSettings(
+    productId: string,
+    payload: ProductSaleUpdatePayload
+  ): Promise<ProductSaleSettings> {
+    const response = await api.put(`/admin/products/${productId}/sale`, payload);
+    return response.data;
   },
 
   // List all products with pagination and filters
