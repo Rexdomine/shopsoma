@@ -2,11 +2,12 @@ import { useEffect, useMemo, useState, useRef, type SVGProps } from 'react';
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { ArrowLeft, Bookmark, ChevronRight, Minus, Plus, X } from 'lucide-react';
 import { designerPath } from '../designers/designerUtils';
-import type { Product, ProductVariant, SizeGuide } from '../../types';
+import type { Product, ProductVariant, SaleType, SizeGuide } from '../../types';
 import { productService } from '../../services/productService';
 import { wishlistService } from '../../services/wishlistService';
 import Loading from '../../components/common/Loading';
 import ProductCard from '../../components/products/ProductCard';
+import SaleBadge, { FINAL_SALE_NOTICE } from '../../components/products/SaleBadge';
 import { IMAGE_CONFIG, ROUTES, STORAGE_KEYS } from '../../config/constants';
 import Layout from '../../components/layout/Layout';
 import AddToBagModal from '../../components/modals/AddToBagModal';
@@ -376,26 +377,73 @@ export default function ProductDetail() {
   }, [product?.variants, selectedColor, selectedSize, selectedVariation?.title]);
 
   // Dynamic pricing based on selected variation, matched size variant, or product
-  const { currentPrice, comparePrice } = useMemo((): { currentPrice: number; comparePrice?: number } => {
+  const { currentPrice, comparePrice, currentSaleType } = useMemo((): {
+    currentPrice: number;
+    comparePrice?: number;
+    currentSaleType: SaleType | null;
+  } => {
+    const productSaleType: SaleType = product?.sale_type === 'clearance' ? 'clearance' : 'sale';
     if (!selectedVariation && matchedVariant && matchedVariant.price != null) {
       const variantPrice = Number(matchedVariant.price);
       const rawCompare =
         matchedVariant.compare_at_price != null
           ? Number(matchedVariant.compare_at_price)
-          : product?.compare_at_price != null
+          : product?.compare_at_price != null && product?.sale_active !== false
             ? Number(product.compare_at_price)
             : undefined;
+      const onSale = rawCompare !== undefined && rawCompare > variantPrice;
       return {
         currentPrice: variantPrice,
-        comparePrice: rawCompare !== undefined && rawCompare > variantPrice ? rawCompare : undefined,
+        comparePrice: onSale ? rawCompare : undefined,
+        currentSaleType: onSale ? matchedVariant.sale_type ?? productSaleType : null,
       };
     }
-    return resolveVariationPricing(
+    // SOMA-34: the API prices every colour + size row (size-level sale prices,
+    // sale switch and window), so prefer that row for the exact selection.
+    if (
+      selectedVariation &&
+      selectedSize &&
+      matchedVariant &&
+      matchedVariant.price != null &&
+      normalizeColorValue(matchedVariant.size) === normalizeColorValue(selectedSize) &&
+      (!matchedVariant.color ||
+        normalizeColorValue(matchedVariant.color) === normalizeColorValue(selectedVariation.title))
+    ) {
+      const variantPrice = Number(matchedVariant.price);
+      const rawCompare =
+        matchedVariant.compare_at_price != null ? Number(matchedVariant.compare_at_price) : undefined;
+      const onSale = rawCompare !== undefined && rawCompare > variantPrice;
+      return {
+        currentPrice: variantPrice,
+        comparePrice: onSale ? rawCompare : undefined,
+        currentSaleType: onSale ? matchedVariant.sale_type ?? productSaleType : null,
+      };
+    }
+    if (!selectedVariation && !matchedVariant && product?.display_price != null) {
+      const displayPrice = Number(product.display_price);
+      const displayCompare =
+        product.display_compare_at_price != null ? Number(product.display_compare_at_price) : undefined;
+      const onSale = displayCompare !== undefined && displayCompare > displayPrice;
+      return {
+        currentPrice: displayPrice,
+        comparePrice: onSale ? displayCompare : undefined,
+        currentSaleType: onSale ? productSaleType : null,
+      };
+    }
+    const resolved = resolveVariationPricing(
       selectedVariation,
       product?.base_price,
       product?.compare_at_price
     );
-  }, [selectedVariation, matchedVariant, product]);
+    if (product?.sale_active === false && resolved.comparePrice !== undefined) {
+      // Sale switched off or outside its window: the original price applies.
+      return { currentPrice: resolved.comparePrice, comparePrice: undefined, currentSaleType: null };
+    }
+    return {
+      ...resolved,
+      currentSaleType: resolved.comparePrice !== undefined ? productSaleType : null,
+    };
+  }, [selectedVariation, selectedSize, matchedVariant, product]);
 
   // Inventory & stock count for current selection
   const currentSizeStock = useMemo(() => {
@@ -977,7 +1025,16 @@ export default function ProductDetail() {
                 {savingsPercent}% Off
               </span>
             )}
+            {currentSaleType && <SaleBadge saleType={currentSaleType} />}
           </div>
+          {currentSaleType === 'clearance' && (
+            <p
+              data-testid="final-sale-notice"
+              className="mt-2 font-ui text-xs uppercase tracking-[0.14em] text-amber-800"
+            >
+              {FINAL_SALE_NOTICE}
+            </p>
+          )}
 
           <div className="mt-8 space-y-6">
             {colorOptions.length > 0 && (

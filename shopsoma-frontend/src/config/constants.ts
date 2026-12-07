@@ -67,6 +67,7 @@ export const ROUTES = {
   DESIGNERS: '/designers',
   DESIGNER_STOREFRONT: '/designers/:designerId',
   NEW_ARRIVALS: '/new',
+  SALE: '/sale',
   PERFUMES: '/perfumes',
   BAGS_WALLETS: '/bags-wallets',
   VERIFY_EMAIL: '/verify-email',

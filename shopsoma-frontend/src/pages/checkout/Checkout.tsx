@@ -28,6 +28,7 @@ import { useAuth } from '../../context/AuthContext';
 import { usePreferenceStore } from '../../store/preferenceStore';
 import { useCurrencyStore } from '../../store/currencyStore';
 import { useCartStore } from '../../store/cartStore';
+import { PROMO_EXCLUDES_SALE_MESSAGE, isFinalSaleItem, promoEligibleItems } from '../../utils/sale';
 import { convertCurrencyWithRates, formatPriceWithConversion, type Currency } from '../../utils/pricing';
 import { loadStripe } from '@stripe/stripe-js';
 import { Elements } from '@stripe/react-stripe-js';
@@ -852,11 +853,24 @@ export default function Checkout() {
     setIsApplyingPromo(true);
     setPromoError('');
 
+    // SOMA-34: promo codes never discount sale or clearance lines.
+    const promoEligibleSubtotalInNgn = promoEligibleItems(cart.items).reduce(
+      (sum, item) =>
+        sum + convertCurrencyWithRates(item.subtotal, item.product.currency || 'NGN', 'NGN', exchangeRates),
+      0
+    );
+    if (cart.items.length > 0 && promoEligibleSubtotalInNgn <= 0) {
+      setIsApplyingPromo(false);
+      setAppliedPromo(null);
+      setPromoError(PROMO_EXCLUDES_SALE_MESSAGE);
+      return;
+    }
+
     try {
       const subtotalForValidation =
         currency === 'USD'
-          ? convertCurrencyWithRates(cartSubtotalInNgn, 'NGN', 'USD', exchangeRates)
-          : cartSubtotalInNgn;
+          ? convertCurrencyWithRates(promoEligibleSubtotalInNgn, 'NGN', 'USD', exchangeRates)
+          : promoEligibleSubtotalInNgn;
 
       const result = await checkoutService.validatePromoCode({
         code: cleanedCode,
@@ -3236,6 +3250,14 @@ export default function Checkout() {
                 <span>Order</span>
                 <span className="text-xs text-gray-500">Currency: {displayCurrency}</span>
               </div>
+              {cart.items.some(isFinalSaleItem) && (
+                <p
+                  className="rounded-sm border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+                  data-testid="checkout-final-sale-notice"
+                >
+                  Your bag includes clearance items. Clearance items are final sale – no returns.
+                </p>
+              )}
               {quotedLineItems.length > 0 && (
                 <div className="space-y-2 border-b border-gray-100 pb-3 text-xs text-gray-700" data-testid="quoted-line-items">
                   {quotedLineItems.map((item) => (

@@ -1,5 +1,5 @@
 import api from './api';
-import type { Product, ProductVariant, ProductImage, ImageUploadResponse, ImageBatchUploadResponse, Variation } from '../types';
+import type { Product, ProductVariant, ProductImage, ImageUploadResponse, ImageBatchUploadResponse, Variation, ProductSaleSettings, ProductSaleUpdatePayload } from '../types';
 
 export interface CreateProductImagePayload {
   image_url: string;
@@ -77,6 +77,8 @@ export interface ProductListParams {
   sort_order?: 'asc' | 'desc';
   in_stock?: boolean;
   status?: string;
+  /** Only products with a live sale or clearance price (SOMA-34). */
+  on_sale?: boolean;
 }
 
 export interface ProductListResponse {
@@ -323,6 +325,22 @@ export const productService = {
 
   async deleteVariant(productId: string, variantId: string): Promise<void> {
     await api.delete(`/products/${productId}/variants/${variantId}`);
+  },
+
+  // ==================== SALE SETTINGS (SOMA-34) ====================
+  // Sale-only changes go live immediately without re-moderation.
+
+  async getSaleSettings(productId: string): Promise<ProductSaleSettings> {
+    const response = await api.get(`/products/${productId}/sale`);
+    return response.data;
+  },
+
+  async updateSaleSettings(
+    productId: string,
+    payload: ProductSaleUpdatePayload
+  ): Promise<ProductSaleSettings> {
+    const response = await api.put(`/products/${productId}/sale`, payload);
+    return response.data;
   },
 
   // ==================== PRODUCT VARIATIONS ====================

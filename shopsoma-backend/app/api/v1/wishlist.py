@@ -14,6 +14,7 @@ from app.models.wishlist import Wishlist
 from app.models.product import Product, ProductStatus, ModerationStatus
 from app.models.vendor import Vendor
 from app.services.vendor_visibility import customer_visible_vendor_product_filter
+from app.schemas.product import product_effective_base_price, product_sale_is_active
 from app.schemas.wishlist import (
     WishlistItemCreate,
     WishlistItemResponse,
@@ -79,8 +80,12 @@ async def get_wishlist(
             product_id=wishlist_item.product_id,
             created_at=wishlist_item.created_at,
             product_title=row.product_title,
-            product_price=float(row.product_price),
-            product_sale_price=float(row.product_sale_price) if row.product_sale_price else None,
+            product_price=float(product_effective_base_price(product) if product else row.product_price),
+            product_sale_price=(
+                float(row.product_sale_price)
+                if row.product_sale_price and (product is None or product_sale_is_active(product))
+                else None
+            ),
             product_image=product_image,
             product_vendor_name=row.product_vendor_name,
             product_slug=str(row.product_db_id),
@@ -161,8 +166,12 @@ async def add_to_wishlist(
         product_id=wishlist_item.product_id,
         created_at=wishlist_item.created_at,
         product_title=product.title,
-        product_price=float(product.base_price),
-        product_sale_price=float(product.compare_at_price) if product.compare_at_price else None,
+        product_price=float(product_effective_base_price(product)),
+        product_sale_price=(
+            float(product.compare_at_price)
+            if product.compare_at_price and product_sale_is_active(product)
+            else None
+        ),
         product_image=product_image,
         product_vendor_name=vendor.business_name if vendor else "Unknown",
         product_slug=str(product.id),

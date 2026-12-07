@@ -11,6 +11,7 @@ from app.models.user import User
 from app.models.vendor import Vendor
 from app.models.vendor_pickup import VendorNotification
 from app.services.email_service import EmailService
+from app.schemas.product import CLEARANCE_LINE_LABEL, SALE_SNAPSHOT_KEYS
 
 # Set up logger
 logger = logging.getLogger(__name__)
@@ -339,7 +340,13 @@ class OrderNotificationService:
 
         variant_summary = ""
         if hasattr(item, "variant_details") and item.variant_details:
-            parts = [f"{k}: {v}" for k, v in item.variant_details.items() if v]
+            parts = [
+                f"{k}: {v}"
+                for k, v in item.variant_details.items()
+                if v and k not in SALE_SNAPSHOT_KEYS
+            ]
+            if item.variant_details.get("sale_type") == "clearance":
+                parts.append(CLEARANCE_LINE_LABEL)
             if parts:
                 variant_summary = f"<p style='margin:2px 0 0;color:#6B7280;font-size:12px;'>{' · '.join(parts)}</p>"
 

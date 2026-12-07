@@ -11,6 +11,7 @@ from pathlib import Path
 import base64
 from decimal import Decimal
 from app.core.config import settings
+from app.schemas.product import CLEARANCE_LINE_LABEL, SALE_SNAPSHOT_KEYS
 
 logger = logging.getLogger(__name__)
 
@@ -373,7 +374,15 @@ class EmailService:
             if not variant_details:
                 details_dict = item.get('variant_details')
                 if isinstance(details_dict, dict):
-                    variant_details = " · ".join(f"{k}: {v}" for k, v in details_dict.items() if v)
+                    variant_details = " · ".join(
+                        f"{k}: {v}"
+                        for k, v in details_dict.items()
+                        if v and k not in SALE_SNAPSHOT_KEYS
+                    )
+                    if details_dict.get("sale_type") == "clearance":
+                        variant_details = " · ".join(
+                            part for part in (variant_details, CLEARANCE_LINE_LABEL) if part
+                        )
 
             is_made_to_order = bool(
                 item.get("made_to_order")

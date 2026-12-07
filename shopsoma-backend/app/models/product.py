@@ -83,6 +83,14 @@ class Product(Base):
     compare_at_price = Column(Numeric(10, 2), nullable=True)
     currency = Column(String(3), default="NGN", nullable=False)  # NGN or USD
 
+    # Sale controls (SOMA-34). Gate every configured sale price on the product
+    # (compare-at, variation and size-level sale prices). Defaults keep legacy
+    # sale pricing live: enabled, no window, regular "sale" type.
+    sale_enabled = Column(Boolean, default=True, server_default="true", nullable=False)
+    sale_type = Column(String(20), default="sale", server_default="sale", nullable=False)
+    sale_starts_at = Column(DateTime(timezone=True), nullable=True)
+    sale_ends_at = Column(DateTime(timezone=True), nullable=True)
+
     # Inventory (for products without variants)
     total_stock = Column(Integer, default=0, nullable=False)
 
@@ -450,6 +458,9 @@ class SizeStock(Base):
         nullable=False,
     )
     stock = Column(Integer, default=0, nullable=False)
+    # Optional size-level sale price (SOMA-34). When the product sale is
+    # active it overrides the variation's sale price for this size only.
+    sale_price = Column(Numeric(10, 2), nullable=True)
 
     created_at = Column(
         DateTime(timezone=True), server_default=func.now(), nullable=False

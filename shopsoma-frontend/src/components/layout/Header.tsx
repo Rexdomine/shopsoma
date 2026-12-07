@@ -264,6 +264,7 @@ export default function Header() {
             <Link to={ROUTES.WOMEN} className="hover:text-primary-dark">Women</Link>
             <Link to={ROUTES.SHOP_EDITS} className="hover:text-primary-dark">Shop Edits</Link>
             <Link to={ROUTES.DESIGNERS} className="hover:text-primary-dark">Designers</Link>
+            <Link to={ROUTES.SALE} className="text-red-700 hover:text-primary-dark">Sale</Link>
           </div>
         </nav>
 
@@ -288,6 +289,7 @@ export default function Header() {
                 Shop Edits
               </Link>
               <Link to={ROUTES.DESIGNERS} className="block" onClick={() => setMobileMenuOpen(false)}>Designers</Link>
+              <Link to={ROUTES.SALE} className="block text-red-700" onClick={() => setMobileMenuOpen(false)}>Sale</Link>
             </div>
 
             <div className="border-t border-[#1E5053]/30 mt-6 pt-6 space-y-3 font-ui text-sm text-primary">

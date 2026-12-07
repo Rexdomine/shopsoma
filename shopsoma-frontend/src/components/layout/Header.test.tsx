@@ -59,7 +59,7 @@ describe('Header Account Navigation', () => {
     expect(screen.getByLabelText('Open menu')).toBeInTheDocument();
   });
 
-  it('renders main navigation links in order: Men | Women | Shop Edits | Designers', () => {
+  it('renders main navigation links in order: Men | Women | Shop Edits | Designers | Sale', () => {
     mockIsAuthenticated = false;
     mockAuthUser = null;
 
@@ -75,12 +75,14 @@ describe('Header Account Navigation', () => {
       'Women',
       'Shop Edits',
       'Designers',
+      'Sale',
     ]);
     expect(desktopNavLinks.map((link) => link.getAttribute('href'))).toEqual([
       '/men',
       '/women',
       '/shop-edits',
       '/designers',
+      '/sale',
     ]);
 
     // Also verify mobile menu includes Designers after Shop Edits

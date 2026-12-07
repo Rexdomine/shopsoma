@@ -9,6 +9,7 @@ import ToastContainer from '../../components/ui/ToastContainer';
 import type { Product, ProductImage } from '../../types';
 import { normalizeProductImageUrl } from '../../utils/productImages';
 import ProductVariationsManager from '../../components/product/ProductVariationsManager';
+import ProductSaleManager from '../../components/product/ProductSaleManager';
 import PriceInput from '../../components/common/PriceInput';
 import { cleanNumberString } from '../../utils/pricing';
 
@@ -544,6 +545,9 @@ export default function VendorProductEdit() {
                 />
               </div>
             )}
+
+            {/* Sale & Clearance (SOMA-34): live immediately, no re-approval */}
+            {id && product && <ProductSaleManager productId={id} mode="vendor" />}
 
             {/* Product Images Card */}
             <div className="bg-white rounded-xl border border-gray-200 shadow-sm overflow-hidden mt-6">

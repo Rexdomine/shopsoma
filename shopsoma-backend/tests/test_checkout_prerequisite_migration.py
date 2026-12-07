@@ -67,7 +67,9 @@ def test_milestone_two_revisions_are_sequential_from_current_head() -> None:
     previous_head = script.get_revision(PREVIOUS_HEAD_REVISION)
     assert previous_head.down_revision == "d5e6f7a8b9c0"
     assert script.get_revision("d5e6f7a8b9c0").down_revision == FREE_SHIPPING_REVISION
-    assert script.get_current_head() == CURRENT_HEAD_REVISION
+    # SOMA-34 product sale controls sit on top of the checkout chain.
+    assert script.get_current_head() == "f8a9b0c1d2e3"
+    assert script.get_revision("f8a9b0c1d2e3").down_revision == CURRENT_HEAD_REVISION
 
 
 def test_expand_validate_contract_and_safe_downgrade_are_frozen() -> None:
