@@ -31,7 +31,7 @@ from app.schemas.product import (
     applied_sale_type,
     find_size_stock,
     product_effective_base_price,
-    product_sale_is_active,
+    resolve_legacy_variant_pricing,
     resolve_variation_pricing,
 )
 from app.api.dependencies import get_optional_user
@@ -96,17 +96,12 @@ def resolve_variant_response(
                 response.compare_at_price = (
                     regular_price if response.price < regular_price else None
                 )
-            elif (
-                variation is None
-                and getattr(product, "compare_at_price", None) is not None
-                and response.price < product.compare_at_price
-            ):
-                if product_sale_is_active(product):
-                    response.compare_at_price = product.compare_at_price
-                else:
-                    # Sale switched off or outside its window (SOMA-34).
-                    response.price = product.compare_at_price
-                    response.compare_at_price = None
+            elif variation is None:
+                # Legacy size row: product compare-at sale plus optional
+                # per-size sale price, gated by the sale switch (SOMA-34).
+                unit_price, regular_price = resolve_legacy_variant_pricing(product, variant)
+                response.price = unit_price
+                response.compare_at_price = regular_price if unit_price < regular_price else None
             response.sale_type = applied_sale_type(
                 product, response.price, response.compare_at_price
             )

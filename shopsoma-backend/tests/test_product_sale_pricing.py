@@ -350,3 +350,87 @@ def test_sale_update_normalizes_naive_dates_to_utc():
         sale_enabled=True, sale_type="clearance", sale_starts_at=datetime(2026, 12, 1, 9, 0)
     )
     assert payload.sale_starts_at.tzinfo is timezone.utc
+
+
+# ---------------------------------------------------------------------------
+# Single products whose sizes are legacy variant rows (SOMA-34 follow-up)
+# ---------------------------------------------------------------------------
+
+from app.schemas.product import ProductVariantResponse, resolve_legacy_variant_pricing  # noqa: E402
+
+
+def _legacy_variant(size, price="50000.00", sale_price=None, stock=4):
+    return SimpleNamespace(
+        id=uuid4(), product_id=uuid4(), size=size, color="Black", color_hex=None,
+        price=Decimal(price), sale_price=Decimal(sale_price) if sale_price else None,
+        stock=stock, sku=None, is_available=True, inherits_price=None,
+        created_at=NOW, updated_at=NOW,
+    )
+
+
+def test_legacy_size_sale_price_applies_to_that_size_only():
+    medium, large = _legacy_variant("12", sale_price="35000.00"), _legacy_variant("14")
+    product = _product(base_price=Decimal("50000.00"), variants=[medium, large])
+    assert resolve_legacy_variant_pricing(product, medium, now=NOW) == (Decimal("35000.00"), Decimal("50000.00"))
+    assert resolve_legacy_variant_pricing(product, large, now=NOW) == (Decimal("50000.00"), Decimal("50000.00"))
+
+
+def test_legacy_size_sale_ignored_when_sale_off_or_not_lower():
+    row = _legacy_variant("12", sale_price="35000.00")
+    product = _product(base_price=Decimal("50000.00"), sale_enabled=False)
+    assert resolve_legacy_variant_pricing(product, row, now=NOW)[0] == Decimal("50000.00")
+    assert resolve_legacy_variant_pricing(product, row, sale_active=True)[0] == Decimal("35000.00")
+    too_high = _legacy_variant("12", sale_price="50000.00")
+    assert resolve_legacy_variant_pricing(_product(base_price=Decimal("50000.00")), too_high, now=NOW)[0] == Decimal("50000.00")
+
+
+def test_legacy_rows_keep_product_level_compare_at_behaviour():
+    row = _legacy_variant("12", price="40000.00")
+    product = _product(base_price=Decimal("40000.00"), compare_at_price=Decimal("50000.00"))
+    assert resolve_legacy_variant_pricing(product, row, now=NOW) == (Decimal("40000.00"), Decimal("50000.00"))
+    product.sale_enabled = False
+    assert resolve_legacy_variant_pricing(product, row, now=NOW) == (Decimal("50000.00"), Decimal("50000.00"))
+    # A size sale below the compare-at reference still wins.
+    product.sale_enabled = True
+    row.sale_price = Decimal("30000.00")
+    assert resolve_legacy_variant_pricing(product, row, now=NOW) == (Decimal("30000.00"), Decimal("50000.00"))
+
+
+def test_product_response_prices_legacy_size_rows():
+    product_id = uuid4()
+    rows = [
+        ProductVariantResponse.model_construct(
+            id=uuid4(), product_id=product_id, size=size, color="Black", color_hex=None,
+            price=Decimal("50000.00"), sale_price=Decimal(sale) if sale else None,
+            compare_at_price=None, sale_type=None, stock=3, sku=None, is_available=True,
+            inherits_price=None, created_at=NOW, updated_at=NOW,
+        )
+        for size, sale in (("10", None), ("12", "35000.00"), ("14", None))
+    ]
+    product = ProductResponse.model_construct(
+        id=product_id, base_price=Decimal("50000.00"), compare_at_price=None,
+        product_type="single", made_to_order=True, total_stock=0, sale_enabled=True,
+        sale_type="clearance", sale_starts_at=None, sale_ends_at=None,
+        variants=rows, variations=[],
+    )
+    product.generate_variants_from_variations()  # pyright: ignore[reportCallIssue]
+
+    by_size = {v.size: v for v in product.variants}
+    assert by_size["12"].price == Decimal("35000.00")
+    assert by_size["12"].compare_at_price == Decimal("50000.00")
+    assert by_size["12"].sale_type == "clearance"
+    assert by_size["10"].price == Decimal("50000.00")
+    assert by_size["10"].compare_at_price is None
+    assert product.is_on_sale is True
+    assert product.display_price == Decimal("35000.00")
+    assert product.display_compare_at_price == Decimal("50000.00")
+
+
+def test_cart_prices_legacy_size_row_with_sale():
+    medium, large = _legacy_variant("12", sale_price="35000.00"), _legacy_variant("14")
+    product = _product(base_price=Decimal("50000.00"), variants=[medium, large], sale_type="clearance")
+    response = resolve_variant_response(product, str(medium.id))
+    assert response.price == Decimal("35000.00")
+    assert response.compare_at_price == Decimal("50000.00")
+    assert response.sale_type == "clearance"
+    assert resolve_cart_purchase_option(product, str(large.id))["price"] == 50000.0

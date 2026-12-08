@@ -107,6 +107,8 @@ export interface ProductVariant {
   color_hex?: string;
   price: number;
   compare_at_price?: number;
+  /** Configured per-size sale price (single products' size rows). */
+  sale_price?: number | null;
   // 'sale' or 'clearance' when `price` is a live sale price (SOMA-34).
   sale_type?: SaleType | null;
   stock: number;
@@ -360,7 +362,19 @@ export interface ProductSaleSettings {
   sale_ends_at?: string | null;
   sale_active: boolean;
   variations: SaleVariationSettings[];
+  /** Sizes of a single product (legacy size rows); empty for variable products. */
+  legacy_sizes?: LegacySizeSettings[];
   recent_changes: ProductSaleChange[];
+}
+
+export interface LegacySizeSettings {
+  variant_id: string;
+  size?: string | null;
+  color?: string | null;
+  stock: number;
+  regular_price: number | string;
+  sale_price: number | string | null;
+  effective_price: number | string;
 }
 
 export interface ProductSaleUpdatePayload {
@@ -369,4 +383,5 @@ export interface ProductSaleUpdatePayload {
   sale_starts_at: string | null;
   sale_ends_at: string | null;
   size_prices: { size_stock_id: string; sale_price: number | null }[];
+  variant_prices?: { variant_id: string; sale_price: number | null }[];
 }

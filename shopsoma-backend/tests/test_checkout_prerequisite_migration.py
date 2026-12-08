@@ -68,7 +68,8 @@ def test_milestone_two_revisions_are_sequential_from_current_head() -> None:
     assert previous_head.down_revision == "d5e6f7a8b9c0"
     assert script.get_revision("d5e6f7a8b9c0").down_revision == FREE_SHIPPING_REVISION
     # SOMA-34 product sale controls sit on top of the checkout chain.
-    assert script.get_current_head() == "f8a9b0c1d2e3"
+    assert script.get_current_head() == "0b1c2d3e4f5a"
+    assert script.get_revision("0b1c2d3e4f5a").down_revision == "f8a9b0c1d2e3"
     assert script.get_revision("f8a9b0c1d2e3").down_revision == CURRENT_HEAD_REVISION
 
 

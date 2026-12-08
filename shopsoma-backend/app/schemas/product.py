@@ -109,6 +109,41 @@ def resolve_variation_pricing(
     return unit_price, regular_price
 
 
+def resolve_legacy_variant_pricing(
+    product: Any,
+    variant: Any,
+    *,
+    now: Optional[datetime] = None,
+    sale_active: Optional[bool] = None,
+) -> Tuple[Decimal, Decimal]:
+    """Return ``(unit_price, regular_price)`` for a legacy size row of a product
+    without variations.
+
+    Keeps the historical behaviour (a product compare-at price above the row
+    price is a product-level sale) and adds an optional per-size sale price.
+    Every sale is ignored while the product sale is switched off or outside
+    its window. Pass ``sale_active=True`` to preview configured prices.
+    """
+    if sale_active is None:
+        sale_active = product_sale_is_active(product, now)
+    price = variant.price
+    compare_at_price = getattr(product, "compare_at_price", None)
+    unit_price = regular_price = price
+    if compare_at_price is not None and price < compare_at_price:
+        if sale_active:
+            regular_price = compare_at_price
+        else:
+            unit_price = regular_price = compare_at_price
+    size_sale_price = getattr(variant, "sale_price", None)
+    if (
+        sale_active
+        and size_sale_price is not None
+        and Decimal("0") < size_sale_price < regular_price
+    ):
+        unit_price = size_sale_price
+    return unit_price, regular_price
+
+
 def find_size_stock(variation: Any, size: Optional[str]) -> Any:
     """Return the variation's size-stock row for ``size`` (case-insensitive), if any."""
     if variation is None or size is None:
@@ -676,6 +711,8 @@ class ProductVariantResponse(ProductVariantBase):
     id: UUID
     product_id: UUID
     compare_at_price: Optional[Decimal] = None
+    # Configured per-size sale price for legacy size rows (SOMA-34).
+    sale_price: Optional[Decimal] = None
     # 'sale' or 'clearance' when this row's price is a live sale price.
     sale_type: Optional[str] = None
     created_at: datetime
@@ -881,18 +918,20 @@ class ProductResponse(ProductBase):
         # variation pricing so persisted legacy variants expose the same
         # effective and compare-at prices as vendor variation responses.
         if self.variants:
-            if not self.variations and self.compare_at_price is not None:
+            if not self.variations:
+                # Legacy size rows of a product without variations: product
+                # compare-at sale plus optional per-size sale prices, gated by
+                # the sale switch/window (SOMA-34). ProductVariant has no
+                # compare-at column, so the display value is derived here.
                 for variant in self.variants:
-                    if not sale_active and variant.price < self.compare_at_price:
-                        # Sale switched off or outside its window: the
-                        # original price is the live price (SOMA-34).
-                        variant.price = self.compare_at_price
+                    unit_price, regular_price = resolve_legacy_variant_pricing(
+                        self, variant, sale_active=sale_active
+                    )
+                    variant.price = unit_price
+                    if unit_price < regular_price:
+                        variant.compare_at_price = regular_price
+                    elif self.compare_at_price is not None or variant.sale_price is not None:
                         variant.compare_at_price = None
-                    elif variant.price < self.compare_at_price:
-                        # ProductVariant has no compare-at column. Derive the
-                        # variant row's display value from the parent so
-                        # a fresh request does not lose the sale metadata.
-                        variant.compare_at_price = self.compare_at_price
             if self.variations:
                 variations_by_title = unique_variations_by_color(self.variations)
                 variations_by_size = unique_variations_by_size(self.variations)
@@ -1146,7 +1185,19 @@ class ProductResponse(ProductBase):
             else:
                 variant.sale_type = None
 
-        if not self.variations:
+        size_sale_rows = [
+            v
+            for v in on_sale_rows
+            if v.sale_price is not None and v.price == v.sale_price
+        ]
+        if not self.variations and size_sale_rows:
+            # A size of a single product has its own sale price: show the best
+            # available size sale on tiles (SOMA-34).
+            available = [v for v in size_sale_rows if v.is_available] or size_sale_rows
+            cheapest = min(available, key=lambda v: v.price)
+            self.display_price = cheapest.price
+            self.display_compare_at_price = cheapest.compare_at_price
+        elif not self.variations:
             # Products without variations price from the product itself; any
             # legacy variant rows may carry stale prices (storefront contract).
             self.display_price = product_effective_base_price(self)
