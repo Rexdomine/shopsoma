@@ -14,7 +14,7 @@ def test_migration_graph_has_exactly_one_head() -> None:
 
     heads = script.get_heads()
 
-    assert heads == ["0b1c2d3e4f5a"]
+    assert heads == ["1c2d3e4f5a6b"]
     assert script.get_revision("0b1c2d3e4f5a").down_revision == "f8a9b0c1d2e3"
     assert script.get_revision("f8a9b0c1d2e3").down_revision == "e7f8a9b0c1d2"
     assert script.get_revision("e7f8a9b0c1d2").down_revision == "e2f3a4b5c6d8"

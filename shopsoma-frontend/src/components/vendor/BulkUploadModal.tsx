@@ -97,9 +97,9 @@ const VARIABLE_SAMPLE_ROWS = [
     product_title: 'Silk Slip Dress',
     description: 'Soft silk slip dress',
     category_slug: 'women-dresses-casual',
-    currency: 'USD',
-    base_price: '180',
-    compare_at_price: '220',
+    currency: 'NGN',
+    base_price: '250000',
+    compare_at_price: '310000',
     product_sku: 'SLIP-DRESS-01',
     weight_kg: '0.75',
     length_cm: '35',
@@ -127,9 +127,9 @@ const VARIABLE_SAMPLE_ROWS = [
     product_title: 'Silk Slip Dress',
     description: 'Soft silk slip dress',
     category_slug: 'women-dresses-casual',
-    currency: 'USD',
-    base_price: '180',
-    compare_at_price: '220',
+    currency: 'NGN',
+    base_price: '250000',
+    compare_at_price: '310000',
     product_sku: 'SLIP-DRESS-01',
     weight_kg: '0.75',
     length_cm: '35',
@@ -346,7 +346,7 @@ export default function BulkUploadModal({ isOpen, onClose, onUploaded }: BulkUpl
               {mode === 'single' ? (
                 <ul className="text-xs text-gray-600 space-y-1 list-disc list-inside">
                   <li>Use category slug (example: men-tops-shirts).</li>
-                  <li>Currency must be NGN or USD.</li>
+                  <li>Currency must be NGN (USD is not available yet).</li>
                   <li>Status can be draft, active, inactive, archived.</li>
                   <li>Leave optional fields blank if not needed.</li>
                   <li>Images are optional. Use up to five public HTTPS direct image URLs in image_1_url through image_5_url; the first nonblank URL is the primary image.</li>
