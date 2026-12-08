@@ -72,7 +72,7 @@ from app.schemas.product import (
     applied_sale_type,
     find_size_stock,
     product_effective_base_price,
-    product_sale_is_active,
+    resolve_legacy_variant_pricing,
     resolve_variation_pricing,
     SALE_TYPE_CLEARANCE,
 )
@@ -336,16 +336,11 @@ async def resolve_order_variant(
                 matching_variation,
                 find_size_stock(matching_variation, variant.size),
             )
-        elif (
-            matching_variation is None
-            and product.compare_at_price is not None
-            and unit_price < product.compare_at_price
-        ):
-            if product_sale_is_active(product):
-                regular_price = product.compare_at_price
-            else:
-                # Sale switched off or outside its window (SOMA-34).
-                unit_price = product.compare_at_price
+        elif matching_variation is None:
+            # Legacy size row: product compare-at sale plus optional per-size
+            # sale price, gated by the sale switch/window (SOMA-34).
+            unit_price, legacy_regular = resolve_legacy_variant_pricing(product, variant)
+            regular_price = legacy_regular if unit_price < legacy_regular else None
         sale_type = applied_sale_type(product, unit_price, regular_price)
         variant_stock = (
             variant.stock

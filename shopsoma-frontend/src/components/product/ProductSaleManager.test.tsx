@@ -129,6 +129,39 @@ describe('ProductSaleManager (SOMA-34)', () => {
     expect(productService.getSaleSettings).not.toHaveBeenCalled();
   });
 
+  it('puts one size of a single product on sale', async () => {
+    vi.mocked(productService.getSaleSettings).mockResolvedValue(
+      settings({
+        product_type: 'single',
+        variations: [],
+        legacy_sizes: [
+          { variant_id: 'v-s', size: 'S', color: null, stock: 3, regular_price: '45000.00', sale_price: null, effective_price: '45000.00' },
+          { variant_id: 'v-m', size: 'M', color: null, stock: 1, regular_price: '45000.00', sale_price: null, effective_price: '45000.00' },
+        ],
+      })
+    );
+    vi.mocked(productService.updateSaleSettings).mockResolvedValue(settings());
+
+    render(<ProductSaleManager productId="prod-1" mode="vendor" />);
+
+    expect(await screen.findByTestId('legacy-sizes')).toBeInTheDocument();
+    const small = screen.getByLabelText('Sale price for size S');
+    fireEvent.change(small, { target: { value: '45000' } });
+    expect(screen.getByRole('alert')).toHaveTextContent(/size S must be less than/i);
+
+    fireEvent.change(small, { target: { value: '30000' } });
+    fireEvent.click(screen.getByRole('button', { name: /save sale settings/i }));
+
+    await waitFor(() => expect(productService.updateSaleSettings).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(productService.updateSaleSettings).mock.calls[0][1]).toMatchObject({
+      size_prices: [],
+      variant_prices: [
+        { variant_id: 'v-s', sale_price: 30000 },
+        { variant_id: 'v-m', sale_price: null },
+      ],
+    });
+  });
+
   it('fills every size of a colour from the "All sizes" input', async () => {
     vi.mocked(productService.getSaleSettings).mockResolvedValue(settings());
 

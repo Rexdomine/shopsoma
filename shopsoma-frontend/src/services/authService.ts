@@ -47,14 +47,47 @@ export interface VerifyOtpPayload {
   code: string;
 }
 
+// Login gets more time than the default 10 s and one retry when the request
+// never reached the server (slow mobile networks, a dropped connection).
+export const LOGIN_TIMEOUT_MS = 30000;
+export const LOGIN_RETRY_DELAY_MS = 1000;
+export const LOGIN_NETWORK_ERROR_MESSAGE =
+  "We couldn't reach ShopSoma. Please check your internet connection and try again.";
+
+/** True when the request failed before any HTTP response (timeout, offline, DNS). */
+export const isNetworkFailure = (error: any): boolean =>
+  !error?.response &&
+  (error?.code === 'ECONNABORTED' ||
+    error?.code === 'ETIMEDOUT' ||
+    error?.code === 'ERR_NETWORK' ||
+    /timeout|network error/i.test(String(error?.message ?? '')));
+
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function withOneNetworkRetry<T>(request: () => Promise<T>): Promise<T> {
+  try {
+    return await request();
+  } catch (error) {
+    if (!isNetworkFailure(error)) throw error;
+    await wait(LOGIN_RETRY_DELAY_MS);
+    return request();
+  }
+}
+
 export const authService = {
   // Login user
   async login(credentials: LoginCredentials): Promise<LoginResponse> {
     try {
-      const response = await api.post('/auth/login', {
-        email: credentials.email,
-        password: credentials.password,
-      });
+      const response = await withOneNetworkRetry(() =>
+        api.post(
+          '/auth/login',
+          {
+            email: credentials.email,
+            password: credentials.password,
+          },
+          { timeout: LOGIN_TIMEOUT_MS }
+        )
+      );
 
       // Store tokens
       const { access_token, refresh_token } = response.data;
@@ -62,7 +95,9 @@ export const authService = {
       localStorage.setItem(STORAGE_KEYS.REFRESH_TOKEN, refresh_token);
 
       // Get user info and store
-      const userResponse = await api.get('/auth/me');
+      const userResponse = await withOneNetworkRetry(() =>
+        api.get('/auth/me', { timeout: LOGIN_TIMEOUT_MS })
+      );
       localStorage.setItem(STORAGE_KEYS.USER, JSON.stringify(userResponse.data));
 
       return {
@@ -74,6 +109,9 @@ export const authService = {
       };
     } catch (error: any) {
       // Enhanced error handling
+      if (isNetworkFailure(error)) {
+        throw new Error(LOGIN_NETWORK_ERROR_MESSAGE);
+      }
       if (error.response?.status === 401) {
         const detailMsg = apiErrorMessage(error, '');
         throw new Error(detailMsg || 'Invalid email or password');

@@ -81,6 +81,7 @@ export default function ProductSaleManager({ productId, mode }: ProductSaleManag
             sizes: Array.isArray(variation.sizes) ? variation.sizes : [],
           }))
         : [],
+      legacy_sizes: Array.isArray(raw.legacy_sizes) ? raw.legacy_sizes : [],
       recent_changes: Array.isArray(raw.recent_changes) ? raw.recent_changes : [],
     };
     setSettings(data);
@@ -95,6 +96,10 @@ export default function ProductSaleManager({ productId, mode }: ProductSaleManag
         prices[size.size_stock_id] = value === null ? '' : String(value);
       })
     );
+    (data.legacy_sizes ?? []).forEach((size) => {
+      const value = toNumber(size.sale_price);
+      prices[size.variant_id] = value === null ? '' : String(value);
+    });
     setSizePrices(prices);
   }, []);
 
@@ -127,6 +132,9 @@ export default function ProductSaleManager({ productId, mode }: ProductSaleManag
   const currency = settings?.currency === 'USD' ? 'USD' : 'NGN';
   const status = resolveSaleStatus(enabled, fromLocalInputValue(startsAt), fromLocalInputValue(endsAt));
   const hasVariations = (settings?.variations.length ?? 0) > 0;
+  const legacySizes = settings?.legacy_sizes ?? [];
+  const sizeLabel = (size: { size?: string | null; color?: string | null }) =>
+    [size.color, size.size].filter(Boolean).join(' / ') || 'One size';
 
   const validationError = useMemo(() => {
     if (!settings) return null;
@@ -149,6 +157,18 @@ export default function ProductSaleManager({ productId, mode }: ProductSaleManag
         }
       }
     }
+    for (const size of settings.legacy_sizes ?? []) {
+      const raw = sizePrices[size.variant_id] ?? '';
+      if (raw.trim() === '') continue;
+      const value = toNumber(raw);
+      const regular = toNumber(size.regular_price) ?? 0;
+      if (value === null || value <= 0) {
+        return `Enter a valid sale price for size ${sizeLabel(size)}.`;
+      }
+      if (value >= regular) {
+        return `Sale price for size ${sizeLabel(size)} must be less than ${formatAmount(regular, currency)}.`;
+      }
+    }
     return null;
   }, [settings, startsAt, endsAt, sizePrices, currency]);
 
@@ -159,6 +179,16 @@ export default function ProductSaleManager({ productId, mode }: ProductSaleManag
       const next = { ...current };
       variation.sizes.forEach((size) => {
         next[size.size_stock_id] = value;
+      });
+      return next;
+    });
+  };
+
+  const applyToAllLegacy = (value: string) => {
+    setSizePrices((current) => {
+      const next = { ...current };
+      legacySizes.forEach((size) => {
+        next[size.variant_id] = value;
       });
       return next;
     });
@@ -180,6 +210,14 @@ export default function ProductSaleManager({ productId, mode }: ProductSaleManag
           sale_price: toNumber(sizePrices[size.size_stock_id]),
         }))
       ),
+      ...(legacySizes.length > 0
+        ? {
+            variant_prices: legacySizes.map((size) => ({
+              variant_id: size.variant_id,
+              sale_price: toNumber(sizePrices[size.variant_id]),
+            })),
+          }
+        : {}),
     };
     try {
       const updated =
@@ -380,6 +418,87 @@ export default function ProductSaleManager({ productId, mode }: ProductSaleManag
                     )}
                   </div>
                 ))}
+              </div>
+            ) : legacySizes.length > 0 ? (
+              <div className="space-y-3" data-testid="legacy-sizes">
+                <p className="text-xs text-gray-500">
+                  Set a sale price on the sizes you want on sale. Leave a size blank to keep it at its regular price.
+                </p>
+                <div className="border border-gray-200 rounded-lg">
+                  <div className="px-4 py-3 bg-gray-50 rounded-t-lg flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-sm font-semibold text-gray-900">Sizes</span>
+                    {legacySizes.length > 1 && (
+                      <label className="flex items-center gap-2 text-xs text-gray-600">
+                        All sizes
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          inputMode="decimal"
+                          placeholder="Sale price"
+                          aria-label="Sale price for all sizes"
+                          onBlur={(event) => {
+                            if (event.target.value !== '') {
+                              applyToAllLegacy(event.target.value);
+                              event.target.value = '';
+                            }
+                          }}
+                          className="w-28 rounded-md border border-gray-200 px-2 py-1 text-sm"
+                        />
+                      </label>
+                    )}
+                  </div>
+                  <table className="w-full text-sm">
+                    <thead>
+                      <tr className="text-left text-xs text-gray-500">
+                        <th className="px-4 py-2 font-medium">Size</th>
+                        <th className="px-4 py-2 font-medium">Stock</th>
+                        <th className="px-4 py-2 font-medium">Regular ({currency})</th>
+                        <th className="px-4 py-2 font-medium">Sale price ({currency})</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {legacySizes.map((size) => (
+                        <tr key={size.variant_id} className="border-t border-gray-100">
+                          <td className="px-4 py-2 font-medium text-gray-900">{sizeLabel(size)}</td>
+                          <td className="px-4 py-2 text-gray-600">{size.stock}</td>
+                          <td className="px-4 py-2 text-gray-600">
+                            {formatAmount(toNumber(size.regular_price) ?? 0, currency)}
+                          </td>
+                          <td className="px-4 py-2">
+                            <div className="flex items-center gap-2">
+                              <input
+                                type="number"
+                                min="0"
+                                step="0.01"
+                                inputMode="decimal"
+                                value={sizePrices[size.variant_id] ?? ''}
+                                onChange={(event) =>
+                                  setSizePrices((current) => ({
+                                    ...current,
+                                    [size.variant_id]: event.target.value,
+                                  }))
+                                }
+                                placeholder="No sale"
+                                aria-label={`Sale price for size ${sizeLabel(size)}`}
+                                className="w-32 rounded-md border border-gray-200 px-2 py-1 text-sm"
+                              />
+                              {(sizePrices[size.variant_id] ?? '') !== '' && (
+                                <button
+                                  type="button"
+                                  onClick={() => setSizePrices((current) => ({ ...current, [size.variant_id]: '' }))}
+                                  className="text-xs text-gray-500 hover:text-gray-800 underline"
+                                >
+                                  Clear
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             ) : (
               <p className="text-xs text-gray-500">

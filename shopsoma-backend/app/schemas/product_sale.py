@@ -20,6 +20,18 @@ class SaleSizePriceUpdate(BaseModel):
         return None if value is None else round(value, 2)
 
 
+class VariantSalePriceUpdate(BaseModel):
+    """Set (or clear with null) the sale price of one legacy size row."""
+
+    variant_id: UUID
+    sale_price: Optional[Decimal] = Field(None, gt=0, le=Decimal("999999.99"))
+
+    @field_validator("sale_price")
+    @classmethod
+    def round_price(cls, value: Optional[Decimal]) -> Optional[Decimal]:
+        return None if value is None else round(value, 2)
+
+
 class ProductSaleUpdate(BaseModel):
     """Full sale settings for a product. Only listed sizes are changed."""
 
@@ -28,6 +40,8 @@ class ProductSaleUpdate(BaseModel):
     sale_starts_at: Optional[datetime] = None
     sale_ends_at: Optional[datetime] = None
     size_prices: List[SaleSizePriceUpdate] = Field(default_factory=list, max_length=500)
+    # Sizes of single products stored as legacy variant rows.
+    variant_prices: List[VariantSalePriceUpdate] = Field(default_factory=list, max_length=500)
 
     @field_validator("sale_starts_at", "sale_ends_at")
     @classmethod
@@ -70,6 +84,19 @@ class SaleVariationSettings(BaseModel):
     sizes: List[SaleSizeSettings] = []
 
 
+class LegacySizeSettings(BaseModel):
+    """A size of a single product (legacy variant row)."""
+
+    variant_id: UUID
+    size: Optional[str] = None
+    color: Optional[str] = None
+    stock: int
+    regular_price: Decimal
+    sale_price: Optional[Decimal] = None
+    # Price for this size while the sale is live.
+    effective_price: Decimal
+
+
 class ProductSaleChange(BaseModel):
     id: UUID
     changed_at: datetime
@@ -91,4 +118,6 @@ class ProductSaleSettingsResponse(BaseModel):
     sale_ends_at: Optional[datetime] = None
     sale_active: bool
     variations: List[SaleVariationSettings] = []
+    # Sizes of a single product (no variations); empty for variable products.
+    legacy_sizes: List[LegacySizeSettings] = []
     recent_changes: List[ProductSaleChange] = []
