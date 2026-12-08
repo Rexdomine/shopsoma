@@ -924,6 +924,15 @@ class ProductResponse(ProductBase):
                 # the sale switch/window (SOMA-34). ProductVariant has no
                 # compare-at column, so the display value is derived here.
                 for variant in self.variants:
+                    if (
+                        variant.compare_at_price is not None
+                        and variant.price is not None
+                        and variant.price < variant.compare_at_price
+                    ):
+                        # Already resolved: FastAPI re-validates the dumped
+                        # response, and recomputing from the sale price
+                        # would lose the regular price.
+                        continue
                     unit_price, regular_price = resolve_legacy_variant_pricing(
                         self, variant, sale_active=sale_active
                     )

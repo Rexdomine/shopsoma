@@ -434,3 +434,34 @@ def test_cart_prices_legacy_size_row_with_sale():
     assert response.compare_at_price == Decimal("50000.00")
     assert response.sale_type == "clearance"
     assert resolve_cart_purchase_option(product, str(large.id))["price"] == 50000.0
+
+
+
+def test_legacy_size_sale_survives_a_second_validation_pass():
+    """FastAPI re-validates the returned response; the size sale must survive."""
+    product_id = uuid4()
+    rows = [
+        ProductVariantResponse.model_construct(
+            id=uuid4(), product_id=product_id, size=size, color="Black", color_hex=None,
+            price=Decimal("50000.00"), sale_price=Decimal(sale) if sale else None,
+            compare_at_price=None, sale_type=None, stock=3, sku=None, is_available=True,
+            inherits_price=None, created_at=NOW, updated_at=NOW,
+        )
+        for size, sale in (("12", "35000.00"), ("14", None))
+    ]
+    product = ProductResponse.model_construct(
+        id=product_id, base_price=Decimal("50000.00"), compare_at_price=None,
+        product_type="single", made_to_order=True, total_stock=0, sale_enabled=True,
+        sale_type="clearance", sale_starts_at=None, sale_ends_at=None,
+        variants=rows, variations=[],
+    )
+    product.generate_variants_from_variations()  # pyright: ignore[reportCallIssue]
+    product.generate_variants_from_variations()  # pyright: ignore[reportCallIssue]
+
+    by_size = {v.size: v for v in product.variants}
+    assert by_size["12"].price == Decimal("35000.00")
+    assert by_size["12"].compare_at_price == Decimal("50000.00")
+    assert by_size["12"].sale_type == "clearance"
+    assert by_size["14"].price == Decimal("50000.00")
+    assert by_size["14"].sale_type is None
+    assert product.display_price == Decimal("35000.00")
