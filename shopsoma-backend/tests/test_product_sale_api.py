@@ -430,3 +430,114 @@ async def test_on_sale_listing_ignores_prices_that_are_not_real_discounts(
     assert {str(single.id), str(colour_sale.id), str(inherited.id)} <= set(listed)
     # Every listed product really is on sale in the storefront response.
     assert all(product["is_on_sale"] for product in listed.values())
+
+
+async def _single_product_with_sizes(db_session: AsyncSession, vendor_id, *, title="Asa Nwa"):
+    from app.models.product import ProductVariant
+
+    product = Product(
+        id=uuid.uuid4(),
+        vendor_id=vendor_id,
+        title=title,
+        base_price=Decimal("50000.00"),
+        currency="NGN",
+        total_stock=9,
+        made_to_order=True,
+        status=ProductStatus.ACTIVE,
+        moderation_status=ModerationStatus.APPROVED,
+    )
+    db_session.add(product)
+    await db_session.flush()
+    rows = {}
+    for size in ("10", "12", "14"):
+        row = ProductVariant(
+            id=uuid.uuid4(), product_id=product.id, size=size, color="Black",
+            price=Decimal("50000.00"), stock=3, is_available=True,
+        )
+        db_session.add(row)
+        rows[size] = row
+    await db_session.commit()
+    return product, rows
+
+
+@pytest.mark.asyncio
+async def test_single_product_sizes_can_go_on_sale(
+    client: AsyncClient, db_session: AsyncSession, vendor_user, customer_user
+):
+    product, rows = await _single_product_with_sizes(db_session, vendor_user["vendor"].id)
+
+    settings = await client.get(f"/api/v1/products/{product.id}/sale", headers=vendor_user["headers"])
+    assert settings.status_code == 200, settings.text
+    assert [s["size"] for s in settings.json()["legacy_sizes"]] == ["10", "12", "14"]
+
+    too_high = await client.put(
+        f"/api/v1/products/{product.id}/sale",
+        json={"sale_enabled": True, "sale_type": "clearance", "variant_prices": [
+            {"variant_id": str(rows["12"].id), "sale_price": "50000.00"}]},
+        headers=vendor_user["headers"],
+    )
+    assert too_high.status_code == 422
+
+    saved = await client.put(
+        f"/api/v1/products/{product.id}/sale",
+        json={"sale_enabled": True, "sale_type": "clearance", "variant_prices": [
+            {"variant_id": str(rows["12"].id), "sale_price": "35000.00"}]},
+        headers=vendor_user["headers"],
+    )
+    assert saved.status_code == 200, saved.text
+    sizes = {s["size"]: s for s in saved.json()["legacy_sizes"]}
+    assert Decimal(sizes["12"]["sale_price"]) == Decimal("35000.00")
+    assert sizes["10"]["sale_price"] is None
+
+    await db_session.refresh(product)
+    assert product.moderation_status == ModerationStatus.APPROVED
+
+    storefront = await client.get(f"/api/v1/products/{product.id}")
+    variants = {v["size"]: v for v in storefront.json()["variants"]}
+    assert Decimal(str(variants["12"]["price"])) == Decimal("35000.00")
+    assert variants["12"]["sale_type"] == "clearance"
+    assert Decimal(str(variants["14"]["price"])) == Decimal("50000.00")
+
+    listing = await client.get("/api/v1/products", params={"on_sale": "true", "page_size": 100})
+    assert str(product.id) in {p["id"] for p in listing.json()["products"]}
+
+    rate = await _create_shipping_rate(db_session, country="United Kingdom")
+    address = await _create_customer_address(db_session, user_id=customer_user["user"].id)
+    await db_session.commit()
+    review = await client.post(
+        "/api/v1/orders/review",
+        json={
+            "items": [
+                {"product_id": str(product.id), "variant_id": str(rows["12"].id), "quantity": 1},
+                {"product_id": str(product.id), "variant_id": str(rows["14"].id), "quantity": 1},
+            ],
+            "shipping_address_id": str(address.id),
+            "shipping_rate_id": str(rate.id),
+            "currency": "NGN",
+        },
+        headers=customer_user["headers"],
+    )
+    assert review.status_code == 200, review.text
+    assert Decimal(str(review.json()["summary"]["subtotal"])) == Decimal("85000.00")
+
+
+@pytest.mark.asyncio
+async def test_variant_prices_rejected_for_products_with_variations(
+    client: AsyncClient, db_session: AsyncSession, vendor_user
+):
+    from app.models.product import ProductVariant
+
+    product, _, _, _ = await _variable_product(db_session, vendor_user["vendor"].id)
+    stray = ProductVariant(
+        id=uuid.uuid4(), product_id=product.id, size="M", color="Black",
+        price=Decimal("30000.00"), stock=1, is_available=True,
+    )
+    db_session.add(stray)
+    await db_session.commit()
+    response = await client.put(
+        f"/api/v1/products/{product.id}/sale",
+        json={"sale_enabled": True, "sale_type": "sale", "variant_prices": [
+            {"variant_id": str(stray.id), "sale_price": "20000.00"}]},
+        headers=vendor_user["headers"],
+    )
+    assert response.status_code == 422

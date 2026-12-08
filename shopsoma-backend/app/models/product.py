@@ -286,6 +286,9 @@ class ProductVariant(Base):
     inherits_stock = Column(Boolean, nullable=True)
     stock = Column(Integer, default=0, nullable=False, index=True)
     sku = Column(String(100), unique=True, nullable=True, index=True)
+    # Optional per-size sale price for single products whose sizes are stored
+    # as legacy variant rows (SOMA-34). Gated by the product sale switch/window.
+    sale_price = Column(Numeric(10, 2), nullable=True)
 
     # Status
     is_available = Column(Boolean, default=True, nullable=False)
