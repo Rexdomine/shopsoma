@@ -14,6 +14,7 @@ setting is missing or not a positive number, nothing is converted.
 """
 
 from decimal import Decimal, InvalidOperation
+import json
 
 import sqlalchemy as sa
 from alembic import op
@@ -66,11 +67,39 @@ def _usd_to_ngn_rate(bind) -> Decimal | None:
     return rate if rate is not None and rate > 0 else None
 
 
+# Catalog rows are guarded by the stock/payment coordinator triggers: every
+# product, variation, size row and size stock written below must be claimed
+# in this transaction first, exactly like the app's coordinate_catalog_write.
+COORDINATOR_SUBJECTS = f"""
+    SELECT 'product' AS subject_kind, id AS subject_id FROM products WHERE currency = 'USD'
+    UNION ALL
+    SELECT 'variation', id FROM variations WHERE product_id IN ({USD_PRODUCTS})
+    UNION ALL
+    SELECT 'product_variant', id FROM product_variants WHERE product_id IN ({USD_PRODUCTS})
+    UNION ALL
+    SELECT 'size_stock', ss.id FROM size_stocks ss
+      JOIN variations v ON v.id = ss.variation_id
+     WHERE v.product_id IN ({USD_PRODUCTS})
+"""
+
+
+def _claim_coordinator_locks(bind) -> None:
+    rows = bind.execute(sa.text(COORDINATOR_SUBJECTS)).all()
+    if not rows:
+        return
+    payload = [{"subject_kind": kind, "subject_id": str(subject_id)} for kind, subject_id in rows]
+    bind.execute(
+        sa.text("SELECT coordinate_stock_payment_write(CAST(:keys AS jsonb))"),
+        {"keys": json.dumps(payload)},
+    )
+
+
 def convert_usd_products(bind) -> Decimal | None:
     """Convert all USD products on ``bind``; returns the rate used, if any."""
     rate = _usd_to_ngn_rate(bind)
     if rate is None:
         return None
+    _claim_coordinator_locks(bind)
     for statement in CONVERSIONS:
         bind.execute(sa.text(statement), {"rate": rate})
     return rate
