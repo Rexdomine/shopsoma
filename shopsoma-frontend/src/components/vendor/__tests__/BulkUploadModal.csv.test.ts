@@ -73,6 +73,7 @@ describe('bulk product CSV image downloads and uploads', () => {
     expect(rowLines).toHaveLength(mode === 'single' ? 1 : 2);
     const rows = rowLines.map(line => line.split(','));
     expect(rows.every(row => row.length === headers.length)).toBe(true);
+    expect(rows.map(row => row[headers.indexOf('currency')])).toEqual(rows.map(() => 'NGN'));
     expect(rows[0][headers.indexOf('image_1_url')]).toMatch(/^https:\/\//);
     expect(rows[0][headers.indexOf('image_2_url')]).toMatch(/^https:\/\//);
     if (mode === 'variable') {
