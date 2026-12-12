@@ -1262,8 +1262,8 @@ export default function AdminOrderDetail() {
                 Record payment outside Paystack
               </h3>
               <p className="text-sm text-gray-600 mb-4">
-                Only record money that has actually arrived. The order then goes to its vendors.
-                Stock is not deducted automatically, so adjust it for these items.
+                Only record money that has actually arrived. The order then goes to its vendors,
+                and stock for items with a stock count is taken off.
               </p>
 
               <label htmlFor="manual-payment-method" className="block text-sm font-medium text-gray-700 mb-1">

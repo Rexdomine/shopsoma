@@ -123,7 +123,9 @@ async def _lock_and_available(db, item) -> int:
     return int(physical) - int(claimed or 0)
 
 
-async def release_active_order_reservations(db, *, order: Order) -> None:
+async def release_active_order_reservations(
+    db, *, order: Order, terminal_reason: str = "checkout_cancelled"
+) -> None:
     """Release an enforced checkout's logical stock claims without restoring stock."""
     reservation_ids = list(
         await db.scalars(
@@ -165,7 +167,7 @@ async def release_active_order_reservations(db, *, order: Order) -> None:
     for reservation in locked_reservations:
         if reservation.state == "active":
             reservation.state = "released"
-            reservation.terminal_reason = "checkout_cancelled"
+            reservation.terminal_reason = terminal_reason
             reservation.row_version += 1
     await db.flush()
 

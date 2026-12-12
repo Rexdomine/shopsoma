@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   processRefund: vi.fn(),
   updatePickupStatus: vi.fn(),
   adminMarkItemReady: vi.fn(),
+  markOrderPaid: vi.fn(),
   success: vi.fn(),
   error: vi.fn(),
   warning: vi.fn(),
@@ -76,6 +77,12 @@ vi.mock('../../services/adminOrderService', () => ({
   refreshDhlTracking: mocks.refreshDhlTracking,
   updatePickupStatus: mocks.updatePickupStatus,
   adminMarkItemReady: mocks.adminMarkItemReady,
+  markOrderPaid: mocks.markOrderPaid,
+  getApiErrorMessage: (err: { response?: { data?: { detail?: { message?: string } | string } } }, fallback: string) => {
+    const detail = err?.response?.data?.detail;
+    if (typeof detail === 'string') return detail;
+    return detail?.message || fallback;
+  },
 }));
 
 import AdminOrderDetail from './AdminOrderDetail';
@@ -652,5 +659,76 @@ describe('AdminOrderDetail production tracking and classification', () => {
     expect(screen.getByTestId('rtw-tag')).toHaveTextContent('Ready to wear');
     expect(screen.getByTestId('rtw-admin-ready')).toHaveTextContent('Available & Ready for pickup');
     expect(screen.getByText(/Confirmed ready:/)).toBeInTheDocument();
+  });
+});
+
+
+describe('AdminOrderDetail manual payment (Mark as paid)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('treats an uppercase PENDING status as unpaid and records a bank transfer', async () => {
+    const unpaid = { ...baseOrder(), payment_status: 'PENDING' } as unknown as OrderDetail;
+    mocks.getOrderDetail.mockResolvedValue(unpaid);
+    mocks.markOrderPaid.mockResolvedValue({ ...baseOrder(), payment_status: 'PAID' });
+
+    renderPage();
+    await screen.findByText('Order #1001');
+    expect(screen.getByText('Awaiting Payment')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Mark as paid' }));
+    const dialog = screen.getByRole('dialog');
+    expect((within(dialog).getByLabelText(/Amount received/) as HTMLInputElement).value).toBe('1200');
+
+    fireEvent.change(within(dialog).getByLabelText('Transfer or receipt reference'), {
+      target: { value: '  GTB-778  ' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Record payment' }));
+
+    await waitFor(() => {
+      expect(mocks.markOrderPaid).toHaveBeenCalledWith('order-1', {
+        method: 'bank_transfer',
+        amount: 1200,
+        reference: 'GTB-778',
+        note: undefined,
+      });
+    });
+    await waitFor(() => expect(mocks.success).toHaveBeenCalled());
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Mark as paid' })).toBeNull();
+  });
+
+  it('does not submit without a reference and shows the server reason on refusal', async () => {
+    mocks.getOrderDetail.mockResolvedValue({ ...baseOrder(), payment_status: 'pending' });
+    mocks.markOrderPaid.mockRejectedValue({
+      response: { data: { detail: { code: 'amount_mismatch', message: 'Amount must equal the order total of NGN 1,200.00.' } } },
+    });
+
+    renderPage();
+    await screen.findByText('Order #1001');
+    fireEvent.click(screen.getByRole('button', { name: 'Mark as paid' }));
+    const dialog = screen.getByRole('dialog');
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Record payment' }));
+    expect(mocks.markOrderPaid).not.toHaveBeenCalled();
+    expect(mocks.error).toHaveBeenCalledWith('Enter the transfer or receipt reference');
+
+    fireEvent.change(within(dialog).getByLabelText('Transfer or receipt reference'), { target: { value: 'REF-1' } });
+    fireEvent.change(within(dialog).getByLabelText(/Amount received/), { target: { value: '600' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Record payment' }));
+
+    await waitFor(() => {
+      expect(mocks.error).toHaveBeenCalledWith('Amount must equal the order total of NGN 1,200.00.');
+    });
+    expect(screen.getByRole('dialog')).toBeTruthy();
+  });
+
+  it('hides Mark as paid on paid orders', async () => {
+    mocks.getOrderDetail.mockResolvedValue({ ...baseOrder(), payment_status: 'PAID' } as unknown as OrderDetail);
+    renderPage();
+    await screen.findByText('Order #1001');
+    expect(screen.queryByRole('button', { name: 'Mark as paid' })).toBeNull();
+    expect(screen.queryByText('Awaiting Payment')).toBeNull();
   });
 });

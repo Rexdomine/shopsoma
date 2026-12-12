@@ -998,10 +998,11 @@ async def mark_order_paid(
 
     order = recorded.order
     logger.info(
-        "[Manual Payment] order=%s admin=%s method=%s stock_to_adjust=%s",
+        "[Manual Payment] order=%s admin=%s method=%s stock_deducted=%s stock_to_adjust=%s",
         order.order_number,
         admin.id,
         payload.method,
+        recorded.stock_deducted,
         recorded.stock_items_to_adjust,
     )
 

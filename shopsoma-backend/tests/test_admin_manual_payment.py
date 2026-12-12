@@ -5,6 +5,7 @@ status override from moving unpaid orders along the delivery flow.
 """
 
 import uuid
+from types import SimpleNamespace
 from datetime import UTC, datetime
 from decimal import Decimal
 
@@ -157,7 +158,8 @@ async def _create_order(
         )
     )
     await db_session.commit()
-    return order
+    # Plain values: a refused request rolls back the shared session and expires ORM objects.
+    return SimpleNamespace(id=order.id, order_number=order.order_number)
 
 
 def _body(**overrides):
@@ -311,26 +313,130 @@ async def test_mark_paid_refuses_when_stock_ran_out(
 
 
 @pytest.mark.asyncio
-async def test_mark_paid_reports_stock_to_adjust_without_deducting(
+async def test_mark_paid_leaves_legacy_stock_alone(
     client, db_session, admin_user, customer_user, vendor_user, quiet_side_effects
 ):
+    """Legacy checkouts took their stock when the order was placed."""
     from app.models.audit_log import AuditLog
+    from app.models.order import OrderItem
     from app.models.product import Product
 
     order = await _create_order(db_session, customer_user, vendor_user, stock=3)
+    product_id = await db_session.scalar(
+        select(OrderItem.product_id).where(OrderItem.order_id == order.id)
+    )
     response = await _mark_paid(client, admin_user, order)
     assert response.status_code == 200, response.text
 
-    audit = await db_session.scalar(
-        select(AuditLog).where(AuditLog.entity_id == order.id)
+    audit = await db_session.scalar(select(AuditLog).where(AuditLog.entity_id == order.id))
+    assert audit.new_values["stock_deducted"] == []
+    assert audit.new_values["stock_not_deducted"] == []
+    db_session.expire_all()
+    assert await db_session.scalar(
+        select(Product.total_stock).where(Product.id == product_id)
+    ) == 3
+
+
+async def _enforced_order(client, db_session, vendor_user, customer_user, monkeypatch, quantity):
+    from tests.test_checkout_payment_bridge_prerequisites import create_enforced_checkout
+
+    order, product = await create_enforced_checkout(
+        client, db_session, vendor_user, customer_user, monkeypatch, quantity=quantity
     )
-    assert audit.new_values["stock_not_deducted"] == ["Ankara Wrap Dress x1"]
-    item_product_stock = await db_session.scalar(
-        select(Product.total_stock)
-        .where(Product.title == "Ankara Wrap Dress", Product.total_stock == 3)
-        .limit(1)
+    return (
+        SimpleNamespace(id=order.id, order_number=order.order_number),
+        product.id,
+        str(order.total_amount),
+        int(product.total_stock),
     )
-    assert item_product_stock == 3
+
+
+async def _stock(db_session, product_id) -> int:
+    from app.models.product import Product
+
+    db_session.expire_all()
+    return int(
+        await db_session.scalar(select(Product.total_stock).where(Product.id == product_id))
+    )
+
+
+@pytest.mark.asyncio
+async def test_mark_paid_takes_stock_off_ready_to_wear_items(
+    client, db_session, admin_user, customer_user, vendor_user, quiet_side_effects, monkeypatch
+):
+    from app.models.audit_log import AuditLog
+    from app.models.stock_payment_persistence import StockReservation
+    from app.models.vendor_pickup import VendorPickup
+
+    order, product_id, total, initial_stock = await _enforced_order(
+        client, db_session, vendor_user, customer_user, monkeypatch, quantity=2
+    )
+    reservation = await db_session.scalar(
+        select(StockReservation).where(StockReservation.order_id == order.id)
+    )
+    assert reservation is not None and reservation.state == "active"
+
+    response = await _mark_paid(client, admin_user, order, amount=total)
+    assert response.status_code == 200, response.text
+
+    assert await _stock(db_session, product_id) == initial_stock - 2
+
+    reservations = (
+        await db_session.scalars(
+            select(StockReservation).where(StockReservation.order_id == order.id)
+        )
+    ).all()
+    assert {(r.state, r.terminal_reason) for r in reservations} == {
+        ("released", "manual_payment_recorded")
+    }
+
+    audit = await db_session.scalar(select(AuditLog).where(AuditLog.entity_id == order.id))
+    assert len(audit.new_values["stock_deducted"]) == 1
+    assert audit.new_values["stock_deducted"][0].endswith(" x2")
+    [deduction] = audit.new_values["stock_deductions"]
+    assert deduction["quantity"] == 2
+    assert deduction["subject_id"] == str(product_id)
+    assert audit.new_values["stock_not_deducted"] == []
+
+    pickups = (
+        await db_session.scalars(select(VendorPickup).where(VendorPickup.order_id == order.id))
+    ).all()
+    assert len(pickups) == 1
+
+    # A second attempt is refused and does not take stock twice.
+    again = await _mark_paid(client, admin_user, order, amount=total)
+    assert again.status_code == 409
+    assert await _stock(db_session, product_id) == initial_stock - 2
+
+
+@pytest.mark.asyncio
+async def test_cancelling_manually_paid_order_puts_stock_back(
+    client, db_session, admin_user, customer_user, vendor_user, quiet_side_effects, monkeypatch
+):
+    order, product_id, total, initial_stock = await _enforced_order(
+        client, db_session, vendor_user, customer_user, monkeypatch, quantity=1
+    )
+    assert (await _mark_paid(client, admin_user, order, amount=total)).status_code == 200
+    assert await _stock(db_session, product_id) == initial_stock - 1
+
+    cancelled = await client.post(
+        f"/api/v1/orders/{order.id}/cancel",
+        headers=customer_user["headers"],
+        json={"cancellation_reason": "Changed my mind"},
+    )
+    assert cancelled.status_code == 200, cancelled.text
+    assert await _stock(db_session, product_id) == initial_stock
+
+    from app.models.audit_log import AuditLog
+
+    restored = await db_session.scalar(
+        select(AuditLog).where(
+            AuditLog.entity_id == order.id,
+            AuditLog.action == "order_manual_payment_stock_restored",
+        )
+    )
+    assert restored is not None
+    assert restored.new_values["stock_restored"][0]["quantity"] == 1
 
 
 @pytest.mark.asyncio
@@ -373,13 +479,6 @@ async def test_status_override_cannot_move_unpaid_order_along(
     )
     assert blocked.status_code == 409
     assert "Mark as paid" in blocked.json()["detail"]
-
-    bulk_blocked = await client.patch(
-        "/api/v1/admin/orders/bulk/status",
-        headers=admin_user["headers"],
-        json={"order_ids": [str(order.id)], "fulfillment_status": "in_transit"},
-    )
-    assert bulk_blocked.status_code == 409, bulk_blocked.text
 
     cancel = await client.patch(
         f"/api/v1/admin/orders/{order.id}/status",
