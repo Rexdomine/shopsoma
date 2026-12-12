@@ -1,0 +1,217 @@
+"""Admin-recorded payments taken outside Paystack (e.g. direct bank transfer).
+
+The payment bridge only marks an order PAID after a provider verifies it. Some
+customers pay ShopSoma directly, so an admin needs a way to record that money
+arrived and release the order to vendors exactly as a verified payment would.
+
+Safety rules kept here:
+- the amount must equal the order total, so a partial transfer cannot release goods;
+- an order with an open provider checkout is refused (the database also blocks it);
+- a transfer reference can be used once, so one transfer cannot pay two orders;
+- stock-managed items must still be available, so the order is not oversold;
+- every manual payment is written to the audit log with the admin who recorded it.
+
+Stock is checked but not deducted: the database only allows reservations to be
+consumed by a verified provider attempt. The admin is told to adjust stock.
+"""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from typing import Optional
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.models.audit_log import AuditLog
+from app.models.order import FulfillmentStatus, Order, OrderItem, PaymentStatus
+from app.models.stock_payment_persistence import PaymentAttempt, StockReservation
+from app.services.checkout.reservations import _lock_and_available
+from app.services.promo_code_service import record_order_promo_redemption
+
+MANUAL_PAYMENT_AUDIT_ACTION = "order_manual_payment_recorded"
+MANUAL_PAYMENT_METHODS = ("bank_transfer", "card_outside_paystack", "cash", "other")
+OPEN_PROVIDER_ATTEMPT_STATES = ("pending", "call_started", "abandoned_unknown")
+_CENT = Decimal("0.01")
+
+
+class ManualPaymentError(Exception):
+    """Business-rule failure safe to show to an admin."""
+
+    def __init__(self, status_code: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+        self.message = message
+
+
+@dataclass(frozen=True, slots=True)
+class ManualPaymentResult:
+    order: Order
+    stock_items_to_adjust: list[str]
+
+
+def normalize_reference(reference: str) -> str:
+    """Trim and collapse whitespace; references are compared case-insensitively."""
+    return " ".join((reference or "").split())
+
+
+def _to_money(value: object) -> Decimal:
+    try:
+        return Decimal(str(value)).quantize(_CENT)
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise ManualPaymentError(400, "invalid_amount", "Amount is not a valid number.") from exc
+
+
+def _status_value(value: object) -> str:
+    return str(getattr(value, "value", value) or "").lower()
+
+
+async def _own_active_claim(
+    session: AsyncSession, *, order_id: uuid.UUID, item: OrderItem
+) -> int:
+    """Quantity this order itself still holds on the subject (counted as a claim)."""
+    claimed = await session.scalar(
+        select(func.coalesce(func.sum(StockReservation.quantity), 0)).where(
+            StockReservation.order_id == order_id,
+            StockReservation.order_item_id == item.id,
+            StockReservation.state == "active",
+            StockReservation.expires_at > func.clock_timestamp(),
+        )
+    )
+    return int(claimed or 0)
+
+
+async def record_manual_payment(
+    session: AsyncSession,
+    *,
+    order_id: uuid.UUID,
+    admin_id: uuid.UUID,
+    method: str,
+    amount: object,
+    reference: str,
+    note: Optional[str] = None,
+) -> ManualPaymentResult:
+    """Mark an unpaid order PAID from an admin-confirmed outside payment.
+
+    Flushes but does not commit; the caller commits and sends notifications.
+    """
+    if method not in MANUAL_PAYMENT_METHODS:
+        raise ManualPaymentError(400, "invalid_method", "Choose how the customer paid.")
+    clean_reference = normalize_reference(reference)
+    if not clean_reference:
+        raise ManualPaymentError(
+            400, "reference_required", "Enter the transfer or receipt reference."
+        )
+    clean_note = (note or "").strip() or None
+
+    order = await session.scalar(
+        select(Order)
+        .options(selectinload(Order.items))
+        .where(Order.id == order_id)
+        .with_for_update()
+    )
+    if order is None:
+        raise ManualPaymentError(404, "order_not_found", "Order not found.")
+
+    payment_status = _status_value(order.payment_status)
+    if payment_status == "paid":
+        raise ManualPaymentError(409, "already_paid", "This order is already paid.")
+    if payment_status == "refunded":
+        raise ManualPaymentError(409, "refunded", "This order has been refunded.")
+    if _status_value(order.fulfillment_status) == FulfillmentStatus.CANCELLED.value:
+        raise ManualPaymentError(409, "cancelled", "This order is cancelled.")
+
+    expected = _to_money(order.total_amount)
+    received = _to_money(amount)
+    currency = (order.currency or "NGN").upper()
+    if received != expected:
+        raise ManualPaymentError(
+            400,
+            "amount_mismatch",
+            f"Amount must equal the order total of {currency} {expected:,.2f}.",
+        )
+
+    open_attempt = await session.scalar(
+        select(PaymentAttempt.id)
+        .where(
+            PaymentAttempt.order_id == order.id,
+            PaymentAttempt.state.in_(OPEN_PROVIDER_ATTEMPT_STATES),
+        )
+        .limit(1)
+    )
+    if open_attempt is not None:
+        raise ManualPaymentError(
+            409,
+            "payment_in_progress",
+            "The customer still has an open Paystack checkout for this order. "
+            "Try again once it has expired.",
+        )
+
+    duplicate = await session.scalar(
+        select(AuditLog.entity_id)
+        .where(
+            AuditLog.action == MANUAL_PAYMENT_AUDIT_ACTION,
+            func.lower(AuditLog.new_values["reference"].astext)
+            == clean_reference.lower(),
+        )
+        .limit(1)
+    )
+    if duplicate is not None:
+        raise ManualPaymentError(
+            409,
+            "duplicate_reference",
+            "This reference was already used to pay another order.",
+        )
+
+    stock_items: list[str] = []
+    for item in sorted(order.items, key=lambda row: str(row.id)):
+        if item.inventory_policy != "stock_managed":
+            continue
+        available = await _lock_and_available(session, item)
+        available += await _own_active_claim(session, order_id=order.id, item=item)
+        if available < item.quantity:
+            raise ManualPaymentError(
+                409,
+                "out_of_stock",
+                f"{item.product_title} no longer has enough stock "
+                f"({max(available, 0)} available, {item.quantity} ordered).",
+            )
+        stock_items.append(f"{item.product_title} x{item.quantity}")
+
+    recorded_at = datetime.now(timezone.utc)
+    order.payment_status = PaymentStatus.PAID
+    await record_order_promo_redemption(session, order)
+
+    method_label = method.replace("_", " ")
+    line = (
+        f"[{recorded_at.isoformat()}] Manual payment recorded: {method_label}, "
+        f"{currency} {expected:,.2f}, ref {clean_reference}"
+        + (f". {clean_note}" if clean_note else "")
+    )
+    order.admin_notes = f"{order.admin_notes}\n\n{line}" if order.admin_notes else line
+
+    session.add(
+        AuditLog(
+            user_id=admin_id,
+            action=MANUAL_PAYMENT_AUDIT_ACTION,
+            entity_type="order",
+            entity_id=order.id,
+            old_values={"payment_status": payment_status.upper()},
+            new_values={
+                "payment_status": PaymentStatus.PAID.value,
+                "method": method,
+                "amount": str(expected),
+                "currency": currency,
+                "reference": clean_reference,
+                "note": clean_note,
+                "stock_not_deducted": stock_items,
+            },
+        )
+    )
+    await session.flush()
+    return ManualPaymentResult(order=order, stock_items_to_adjust=stock_items)

@@ -22,11 +22,14 @@ import {
   runShadowQuote,
   adminMarkItemReady,
   bookShipbubblePickup,
+  markOrderPaid,
+  getApiErrorMessage,
 } from '../../services/adminOrderService';
 import type {
   OrderDetail,
   FulfillmentStatus,
   ShadowQuoteResult,
+  ManualPaymentMethod,
 } from '../../services/adminOrderService';
 import { getStatusBadgeConfig } from '../../utils/orderStatusMessages';
 import { formatPriceWithConversion } from '../../utils/pricing';
@@ -62,6 +65,14 @@ export default function AdminOrderDetail() {
   // Cancel/Refund modals
   const [showCancelModal, setShowCancelModal] = useState(false);
   const [showRefundModal, setShowRefundModal] = useState(false);
+  const [showMarkPaidModal, setShowMarkPaidModal] = useState(false);
+  const [markingPaid, setMarkingPaid] = useState(false);
+  const [manualPayment, setManualPayment] = useState<{
+    method: ManualPaymentMethod;
+    amount: string;
+    reference: string;
+    note: string;
+  }>({ method: 'bank_transfer', amount: '', reference: '', note: '' });
   const [cancelReason, setCancelReason] = useState('');
   const [refundReason, setRefundReason] = useState('');
   const [refundType, setRefundType] = useState<'full' | 'partial'>('full');
@@ -138,7 +149,7 @@ export default function AdminOrderDetail() {
       setStatusNotes('');
     } catch (err) {
       console.error('Failed to update status:', err);
-      error('Failed to update order status');
+      error(getApiErrorMessage(err, 'Failed to update order status'));
       return;
     } finally {
       setUpdating(false);
@@ -318,6 +329,51 @@ export default function AdminOrderDetail() {
     order?.tracking_number?.startsWith('SB-')
   );
   const isShipbubbleBooked = Boolean(order?.tracking_number?.startsWith('SB-'));
+
+  const paymentStatus = (order?.payment_status || '').toLowerCase();
+  const isUnpaid = paymentStatus === 'pending' || paymentStatus === 'failed';
+
+  const openMarkPaidModal = () => {
+    if (!order) return;
+    setManualPayment({
+      method: 'bank_transfer',
+      amount: String(order.total_amount ?? ''),
+      reference: '',
+      note: '',
+    });
+    setShowMarkPaidModal(true);
+  };
+
+  const handleMarkPaid = async () => {
+    if (!order) return;
+    const amount = Number(manualPayment.amount);
+    const reference = manualPayment.reference.trim();
+    if (!reference) {
+      error('Enter the transfer or receipt reference');
+      return;
+    }
+    if (!Number.isFinite(amount) || amount <= 0) {
+      error('Enter the amount received');
+      return;
+    }
+    try {
+      setMarkingPaid(true);
+      const updated = await markOrderPaid(order.id, {
+        method: manualPayment.method,
+        amount,
+        reference,
+        note: manualPayment.note.trim() || undefined,
+      });
+      setOrder(updated);
+      setShowMarkPaidModal(false);
+      success('Payment recorded. The order is now visible to its vendors.');
+    } catch (err) {
+      console.error('Failed to record manual payment:', err);
+      error(getApiErrorMessage(err, 'Failed to record the payment'));
+    } finally {
+      setMarkingPaid(false);
+    }
+  };
 
   const handleBookShipbubblePickup = async () => {
     if (!order) return;
@@ -793,21 +849,21 @@ export default function AdminOrderDetail() {
                 <div>
                   <div className="flex items-center justify-between mb-4">
                     {(() => {
-                      if (order.payment_status === 'pending') {
+                      if (paymentStatus === 'pending') {
                         return (
                           <span className="px-3 py-1 rounded-full text-sm font-medium bg-amber-100 text-amber-800 border border-amber-200">
                             Awaiting Payment
                           </span>
                         );
                       }
-                      if (order.payment_status === 'failed') {
+                      if (paymentStatus === 'failed') {
                         return (
                           <span className="px-3 py-1 rounded-full text-sm font-medium bg-red-100 text-red-800 border border-red-200">
                             Payment Failed
                           </span>
                         );
                       }
-                      if (order.payment_status === 'refunded') {
+                      if (paymentStatus === 'refunded') {
                         return (
                           <span className="px-3 py-1 rounded-full text-sm font-medium bg-gray-100 text-gray-800 border border-gray-200">
                             Payment Refunded
@@ -821,17 +877,28 @@ export default function AdminOrderDetail() {
                         </span>
                       );
                     })()}
-                    <button
-                      onClick={() => setEditingStatus(true)}
-                      className="text-[#105E53] hover:text-[#0d4a41] text-sm"
-                    >
-                      {isShipbubbleOrder ? 'Manual Override' : 'Update'}
-                    </button>
+                    <div className="flex items-center gap-3">
+                      {isUnpaid && (
+                        <button
+                          type="button"
+                          onClick={openMarkPaidModal}
+                          className="px-3 py-1 rounded-md bg-[#105E53] text-white text-sm hover:bg-[#0d4a41]"
+                        >
+                          Mark as paid
+                        </button>
+                      )}
+                      <button
+                        onClick={() => setEditingStatus(true)}
+                        className="text-[#105E53] hover:text-[#0d4a41] text-sm"
+                      >
+                        {isShipbubbleOrder ? 'Manual Override' : 'Update'}
+                      </button>
+                    </div>
                   </div>
                   <div className="space-y-2 text-sm">
                     <div>
                       <span className="text-gray-600">Payment:</span>{' '}
-                      <span className="font-medium capitalize">{order.payment_status}</span>
+                      <span className="font-medium capitalize">{paymentStatus || order.payment_status}</span>
                     </div>
                     {order.delivered_at && (
                       <div>
@@ -856,7 +923,7 @@ export default function AdminOrderDetail() {
                         <button
                           type="button"
                           onClick={handleBookShipbubblePickup}
-                          disabled={bookingShipbubble || order.payment_status !== 'paid'}
+                          disabled={bookingShipbubble || paymentStatus !== 'paid'}
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-sm bg-[#105E53] text-white text-xs font-medium hover:bg-[#0d4a41] disabled:opacity-50 transition-colors"
                         >
                           {bookingShipbubble ? 'Dispatching Pickup...' : 'Mark Ready & Request ShipBubble Pickup'}
@@ -1183,6 +1250,98 @@ export default function AdminOrderDetail() {
         )}
 
         {/* Refund Modal */}
+        {showMarkPaidModal && (
+          <div
+            className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="mark-paid-title"
+          >
+            <div className="bg-white rounded-lg p-6 max-w-md w-full">
+              <h3 id="mark-paid-title" className="text-lg font-semibold text-gray-900 mb-1">
+                Record payment outside Paystack
+              </h3>
+              <p className="text-sm text-gray-600 mb-4">
+                Only record money that has actually arrived. The order then goes to its vendors.
+                Stock is not deducted automatically, so adjust it for these items.
+              </p>
+
+              <label htmlFor="manual-payment-method" className="block text-sm font-medium text-gray-700 mb-1">
+                Method
+              </label>
+              <select
+                id="manual-payment-method"
+                value={manualPayment.method}
+                onChange={(e) =>
+                  setManualPayment((prev) => ({ ...prev, method: e.target.value as ManualPaymentMethod }))
+                }
+                className="w-full mb-3 px-3 py-2 border border-gray-300 rounded-lg"
+              >
+                <option value="bank_transfer">Bank transfer</option>
+                <option value="card_outside_paystack">Card (outside Paystack)</option>
+                <option value="cash">Cash</option>
+                <option value="other">Other</option>
+              </select>
+
+              <label htmlFor="manual-payment-amount" className="block text-sm font-medium text-gray-700 mb-1">
+                Amount received (order total {formatDisplayPrice(order.total_amount)})
+              </label>
+              <input
+                id="manual-payment-amount"
+                type="number"
+                step="0.01"
+                min="0"
+                value={manualPayment.amount}
+                onChange={(e) => setManualPayment((prev) => ({ ...prev, amount: e.target.value }))}
+                className="w-full mb-3 px-3 py-2 border border-gray-300 rounded-lg"
+              />
+
+              <label htmlFor="manual-payment-reference" className="block text-sm font-medium text-gray-700 mb-1">
+                Transfer or receipt reference
+              </label>
+              <input
+                id="manual-payment-reference"
+                type="text"
+                maxLength={100}
+                value={manualPayment.reference}
+                onChange={(e) => setManualPayment((prev) => ({ ...prev, reference: e.target.value }))}
+                className="w-full mb-3 px-3 py-2 border border-gray-300 rounded-lg"
+              />
+
+              <label htmlFor="manual-payment-note" className="block text-sm font-medium text-gray-700 mb-1">
+                Note (optional)
+              </label>
+              <textarea
+                id="manual-payment-note"
+                maxLength={500}
+                rows={2}
+                value={manualPayment.note}
+                onChange={(e) => setManualPayment((prev) => ({ ...prev, note: e.target.value }))}
+                className="w-full mb-4 px-3 py-2 border border-gray-300 rounded-lg"
+              />
+
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={handleMarkPaid}
+                  disabled={markingPaid}
+                  className="flex-1 px-4 py-2 bg-[#105E53] text-white rounded-lg hover:bg-[#0d4a41] disabled:opacity-50"
+                >
+                  {markingPaid ? 'Recording...' : 'Record payment'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowMarkPaidModal(false)}
+                  disabled={markingPaid}
+                  className="px-4 py-2 border border-gray-300 rounded-lg hover:bg-gray-50"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {showRefundModal && (
           <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
             <div className="bg-white rounded-lg p-6 max-w-md w-full">
