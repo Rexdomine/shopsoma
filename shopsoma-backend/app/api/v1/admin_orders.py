@@ -48,6 +48,7 @@ from app.schemas.admin_order import (
     OrderStats,
     PaginatedOrders,
     OrderStatusUpdate,
+    ManualPaymentRecord,
     ShippingInfoUpdate,
     PickupStatusUpdate,
     BulkStatusUpdate,
@@ -725,6 +726,33 @@ async def get_order_detail(
 # ORDER UPDATES
 # ============================================================================
 
+_MANUAL_METHOD_LABELS = {
+    "bank_transfer": "Bank transfer",
+    "card_outside_paystack": "Card (outside Paystack)",
+    "cash": "Cash",
+    "other": "Manual payment",
+}
+
+_UNPAID_ALLOWED_STATUSES = {FulfillmentStatus.ORDER_RECEIVED, FulfillmentStatus.CANCELLED}
+
+
+def _ensure_status_allowed_for_payment(order: Order, new_status: FulfillmentStatus) -> None:
+    """Unpaid orders must not move along the delivery flow.
+
+    Vendors only see paid orders, so advancing an unpaid order hides it from them
+    while it looks in progress to staff. Record the payment first.
+    """
+    payment = str(getattr(order.payment_status, "value", order.payment_status) or "").upper()
+    if payment != PaymentStatus.PAID.value and new_status not in _UNPAID_ALLOWED_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Order {order.order_number} is not paid yet. Record the payment "
+                "with Mark as paid before moving it along."
+            ),
+        )
+
+
 @router.patch("/{order_id}/status", response_model=OrderDetail)
 async def update_order_status(
     order_id: str,
@@ -756,6 +784,9 @@ async def update_order_status(
     # Store old status for notification
     old_status = order.fulfillment_status
     new_status = update_data.fulfillment_status
+
+    if new_status != old_status:
+        _ensure_status_allowed_for_payment(order, new_status)
 
     if new_status == FulfillmentStatus.CANCELLED:
         try:
@@ -920,6 +951,92 @@ async def update_order_status(
         await _broadcast_order_update(order)
 
     # Return updated order
+    return await get_order_detail(str(order.id), admin, db)
+
+
+@router.post("/{order_id}/mark-paid", response_model=OrderDetail)
+async def mark_order_paid(
+    order_id: UUID,
+    payload: ManualPaymentRecord,
+    admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Record a payment taken outside Paystack and release the order to vendors.
+
+    Errors: 400 amount/reference problems, 404 unknown order, 409 already paid,
+    cancelled, refunded, open Paystack checkout, reused reference or no stock.
+    """
+    from app.api.v1.payments import (
+        send_order_confirmation_after_payment,
+        send_vendor_notifications_after_payment,
+    )
+    from app.services.email_service import email_service
+    from app.services.orders.vendor_fulfilment import start_verified_order_fulfilment
+    from app.services.payments.manual_payment import (
+        ManualPaymentError,
+        record_manual_payment,
+    )
+
+    try:
+        recorded = await record_manual_payment(
+            db,
+            order_id=order_id,
+            admin_id=admin.id,
+            method=payload.method,
+            amount=payload.amount,
+            reference=payload.reference,
+            note=payload.note,
+        )
+        await start_verified_order_fulfilment(db, order_id=order_id)
+        await db.commit()
+    except ManualPaymentError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+
+    order = recorded.order
+    logger.info(
+        "[Manual Payment] order=%s admin=%s method=%s stock_deducted=%s stock_to_adjust=%s",
+        order.order_number,
+        admin.id,
+        payload.method,
+        recorded.stock_deducted,
+        recorded.stock_items_to_adjust,
+    )
+
+    # Same follow-up as a verified Paystack payment; failures never undo the payment.
+    customer = await db.get(User, order.customer_id)
+    if customer is not None and customer.email:
+        try:
+            await email_service.send_payment_receipt_email(
+                email=customer.email,
+                name=customer.full_name,
+                order_number=order.order_number,
+                amount=float(order.total_amount),
+                currency=order.currency or "NGN",
+                payment_method=_MANUAL_METHOD_LABELS.get(payload.method, "Manual payment"),
+                reference=payload.reference,
+            )
+        except Exception as exc:  # pragma: no cover - email provider failure
+            logger.warning("Manual payment receipt email failed for %s: %s", order.order_number, exc)
+    await send_order_confirmation_after_payment(db, order.id)
+    await send_vendor_notifications_after_payment(db, order.id)
+    try:
+        from app.services.shipping.shipbubble_booking import (
+            record_shipbubble_selection_on_paid_order,
+        )
+
+        if await record_shipbubble_selection_on_paid_order(db, order_id=order.id) is not None:
+            await db.commit()
+    except Exception as sb_exc:
+        await db.rollback()
+        logger.warning("Failed recording ShipBubble selection after manual payment: %s", sb_exc)
+
+    refreshed = await db.get(Order, order.id)
+    if refreshed is not None:
+        await _broadcast_order_update(refreshed)
     return await get_order_detail(str(order.id), admin, db)
 
 
@@ -1364,6 +1481,8 @@ async def bulk_update_status(
     updated_count = 0
     orders_to_notify = []
     for order in orders:
+        if order.fulfillment_status != update_data.fulfillment_status:
+            _ensure_status_allowed_for_payment(order, update_data.fulfillment_status)
         if update_data.fulfillment_status == FulfillmentStatus.CANCELLED:
             try:
                 await ensure_order_cancellation_allowed(db, order_id=order.id)

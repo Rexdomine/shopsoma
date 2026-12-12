@@ -328,6 +328,47 @@ export const updateOrderStatus = async (
   return response.data;
 };
 
+export type ManualPaymentMethod =
+  | 'bank_transfer'
+  | 'card_outside_paystack'
+  | 'cash'
+  | 'other';
+
+export interface ManualPaymentRecord {
+  method: ManualPaymentMethod;
+  amount: number;
+  reference: string;
+  note?: string;
+}
+
+/**
+ * Record a payment taken outside Paystack and release the order to vendors.
+ * The backend refuses (409/400) if the amount differs from the order total,
+ * a Paystack checkout is still open, the reference was used before, or stock ran out.
+ */
+export const markOrderPaid = async (
+  orderId: string,
+  data: ManualPaymentRecord
+): Promise<OrderDetail> => {
+  const response = await api.post<OrderDetail>(
+    `/admin/orders/${orderId}/mark-paid`,
+    data,
+    { timeout: 30000 }
+  );
+  return response.data;
+};
+
+/** Read a readable message from an API error (string or {message} detail). */
+export const getApiErrorMessage = (err: unknown, fallback: string): string => {
+  const detail = (err as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+  if (typeof detail === 'string' && detail.trim()) return detail;
+  if (detail && typeof detail === 'object' && 'message' in detail) {
+    const message = (detail as { message?: unknown }).message;
+    if (typeof message === 'string' && message.trim()) return message;
+  }
+  return fallback;
+};
+
 /**
  * Update shipping information
  */

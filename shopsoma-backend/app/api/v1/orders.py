@@ -2598,6 +2598,7 @@ async def cancel_order(
         and item.variant_details.get("size_stock_id")
     ]
     consumed_reservations = []
+    manually_deducted_items = []
     paid_domestic_checkout = (
         order.workflow_cohort == "domestic_checkout_v1"
         and order.payment_status == PaymentStatus.PAID
@@ -2612,9 +2613,18 @@ async def cancel_order(
             )
         ).all()
         if not consumed_reservations:
-            await db.commit()
-            refreshed_result = await db.execute(query)
-            return refreshed_result.scalar_one()
+            # Paid by an admin-recorded manual payment: stock was taken off
+            # directly (recorded in the audit log), not by consuming reservations.
+            from app.services.payments.manual_payment import (
+                manual_stock_to_restore,
+                record_manual_stock_restored,
+            )
+
+            manually_deducted_items = await manual_stock_to_restore(db, order.id)
+            if not manually_deducted_items:
+                await db.commit()
+                refreshed_result = await db.execute(query)
+                return refreshed_result.scalar_one()
     extant_size_stock_ids = await coordinate_catalog_write(
         db,
         order_ids=[order.id],
@@ -2654,6 +2664,36 @@ async def cancel_order(
                     .where(Product.id == reservation.product_id)
                     .values(total_stock=Product.total_stock + reservation.quantity)
                 )
+    elif manually_deducted_items:
+        for deduction in manually_deducted_items:
+            subject_kind = deduction.get("subject_kind")
+            subject_id = UUID(str(deduction["subject_id"]))
+            quantity = int(deduction["quantity"])
+            if subject_kind == "size_stock":
+                if subject_id in extant_size_stock_ids:
+                    await db.execute(
+                        update(SizeStock)
+                        .where(SizeStock.id == subject_id)
+                        .values(stock=SizeStock.stock + quantity)
+                    )
+            elif subject_kind == "product_variant":
+                await db.execute(
+                    update(ProductVariant)
+                    .where(ProductVariant.id == subject_id)
+                    .values(stock=ProductVariant.stock + quantity)
+                )
+            elif subject_kind == "product":
+                await db.execute(
+                    update(Product)
+                    .where(Product.id == subject_id)
+                    .values(total_stock=Product.total_stock + quantity)
+                )
+        record_manual_stock_restored(
+            db,
+            order_id=order.id,
+            deductions=manually_deducted_items,
+            actor_id=current_user.id if current_user else None,
+        )
     else:
         for item in order.items:
             if item.inventory_policy == "made_to_order":

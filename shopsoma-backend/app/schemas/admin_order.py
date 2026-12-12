@@ -19,6 +19,23 @@ _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 # REQUEST SCHEMAS
 # ============================================================================
 
+class ManualPaymentRecord(BaseModel):
+    """Record a payment taken outside Paystack (e.g. direct bank transfer)."""
+
+    method: Literal["bank_transfer", "card_outside_paystack", "cash", "other"]
+    amount: Decimal = Field(..., gt=0)
+    reference: str = Field(..., min_length=1, max_length=100)
+    note: Optional[str] = Field(None, max_length=500)
+
+    @field_validator("reference")
+    @classmethod
+    def _reference_not_blank(cls, value: str) -> str:
+        cleaned = " ".join(value.split())
+        if not cleaned:
+            raise ValueError("Reference is required")
+        return cleaned
+
+
 class OrderStatusUpdate(BaseModel):
     """Update order fulfillment status"""
     fulfillment_status: FulfillmentStatus
