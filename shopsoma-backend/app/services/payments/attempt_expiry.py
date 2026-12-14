@@ -10,13 +10,19 @@ and blocked "Mark as paid" on the abandoned order itself.
 
 This module expires those attempts once the database allows it:
 
-- ``pending`` after its payment window (``expires_at``);
-- ``call_started`` after its authorization deadline (window plus grace).
+- ``pending`` after its payment window (``expires_at``), in any cohort;
+- ``call_started`` after its authorization deadline (window plus grace), for
+  domestic_checkout_v1 attempts only. The legacy validator has no
+  call_started -> expired transition, so legacy attempts in that state are left
+  to the legacy reconciliation path instead of failing on every sweep.
 
 It is the same rule the payment bridge already applies lazily before a retry.
 A provider success that arrives after expiry is still handled by the bridge's
 late-payment exception path, so no money is lost by expiring the attempt.
-Reservations linked to an expired attempt are expired with them.
+Reservations linked to an expired attempt are expired with them. A
+reservation can outlive its attempt (hold times shortened between checkout and
+payment); the sweep expires those once their own deadline passes, so a later
+payment retry can replace them.
 """
 
 from __future__ import annotations
@@ -39,6 +45,7 @@ from app.models.stock_payment_persistence import (
 logger = logging.getLogger(__name__)
 
 LAPSED_ATTEMPT_RESERVATION_REASON = "authorization_deadline_elapsed"
+DOMESTIC_CHECKOUT_COHORT = "domestic_checkout_v1"
 
 
 def _lapsed_condition(now):
@@ -46,8 +53,27 @@ def _lapsed_condition(now):
         and_(PaymentAttempt.state == "pending", PaymentAttempt.expires_at <= now),
         and_(
             PaymentAttempt.state == "call_started",
+            PaymentAttempt.workflow_cohort == DOMESTIC_CHECKOUT_COHORT,
             PaymentAttempt.authorization_deadline_at <= now,
         ),
+    )
+
+
+def _leftover_reservation_condition(now):
+    """An active hold past its own deadline whose linked attempts are all expired."""
+
+    def linked_attempts():
+        return (
+            select(PaymentAttemptReservation.attempt_id)
+            .join(PaymentAttempt, PaymentAttempt.id == PaymentAttemptReservation.attempt_id)
+            .where(PaymentAttemptReservation.reservation_id == StockReservation.id)
+        )
+
+    return and_(
+        StockReservation.state == "active",
+        StockReservation.expires_at <= now,
+        linked_attempts().where(PaymentAttempt.state == "expired").exists(),
+        ~linked_attempts().where(PaymentAttempt.state != "expired").exists(),
     )
 
 
@@ -97,6 +123,21 @@ async def _lapsed_attempt_ids(
         statement.order_by(PaymentAttempt.order_id, PaymentAttempt.id).limit(limit)
     )
     return [(row.order_id, row.id) for row in rows]
+
+
+async def lapsed_attempt_order_ids(
+    session: AsyncSession,
+    *,
+    subjects: Iterable[tuple[str, uuid.UUID]],
+    limit: int = 50,
+) -> list[uuid.UUID]:
+    """Orders with a lapsed attempt holding stock on any of these subjects."""
+    seen: dict[uuid.UUID, None] = {}
+    for order_id, _ in await _lapsed_attempt_ids(
+        session, order_ids=None, subjects=subjects, limit=limit
+    ):
+        seen.setdefault(order_id, None)
+    return list(seen)
 
 
 async def _expire_one(
@@ -162,6 +203,53 @@ async def _expire_one(
     return True
 
 
+async def _leftover_reservation_ids(
+    session: AsyncSession, *, limit: int
+) -> list[tuple[uuid.UUID, uuid.UUID]]:
+    rows = await session.execute(
+        select(StockReservation.order_id, StockReservation.id)
+        .where(_leftover_reservation_condition(func.clock_timestamp()))
+        .order_by(StockReservation.order_id, StockReservation.id)
+        .limit(limit)
+    )
+    return [(row.order_id, row.id) for row in rows]
+
+
+async def _expire_leftover_reservation(
+    session: AsyncSession, *, order_id: uuid.UUID, reservation_id: uuid.UUID
+) -> bool:
+    """Expire one hold that outlived its expired attempt. True if it changed."""
+    if (
+        await session.scalar(
+            select(Order.id)
+            .where(Order.id == order_id)
+            .with_for_update(skip_locked=True)
+        )
+        is None
+    ):
+        return False  # another transaction is working on this order; leave it
+    reservation = await session.scalar(
+        select(StockReservation)
+        .where(
+            StockReservation.id == reservation_id,
+            _leftover_reservation_condition(func.clock_timestamp()),
+        )
+        .with_for_update()
+    )
+    if reservation is None:
+        return False  # replaced, consumed or released meanwhile
+    reservation.state = "expired"
+    reservation.terminal_reason = LAPSED_ATTEMPT_RESERVATION_REASON
+    reservation.row_version += 1
+    await session.flush()
+    logger.info(
+        "Expired stock hold %s on order %s that outlived its expired checkout",
+        reservation_id,
+        order_id,
+    )
+    return True
+
+
 async def expire_lapsed_payment_attempts(
     session: AsyncSession,
     *,
@@ -191,8 +279,12 @@ async def expire_lapsed_payment_attempts(
 async def expire_lapsed_payment_attempts_once(
     *, session_factory=AsyncSessionLocal, limit: int = 100
 ) -> dict[str, int]:
-    """One scheduled sweep: each attempt in its own short transaction."""
-    counts = {"expired": 0, "skipped": 0, "failed": 0}
+    """One scheduled sweep: each attempt or hold in its own short transaction.
+
+    ``expired`` counts attempts closed; ``released`` counts holds that had
+    outlived an already expired attempt and were expired on their own.
+    """
+    counts = {"expired": 0, "released": 0, "skipped": 0, "failed": 0}
     async with session_factory() as session:
         candidates = await _lapsed_attempt_ids(
             session, order_ids=None, subjects=None, limit=limit
@@ -211,11 +303,30 @@ async def expire_lapsed_payment_attempts_once(
                 counts["failed"] += 1
                 continue
         counts["expired" if changed else "skipped"] += 1
+
+    async with session_factory() as session:
+        leftovers = await _leftover_reservation_ids(session, limit=limit)
+        await session.rollback()
+    for order_id, reservation_id in leftovers:
+        async with session_factory() as session:
+            try:
+                changed = await _expire_leftover_reservation(
+                    session, order_id=order_id, reservation_id=reservation_id
+                )
+                await session.commit()
+            except Exception:  # one bad row must not stop the sweep
+                await session.rollback()
+                logger.exception("Could not expire stock hold %s", reservation_id)
+                counts["failed"] += 1
+                continue
+        counts["released" if changed else "skipped"] += 1
     return counts
 
 
 __all__ = [
+    "DOMESTIC_CHECKOUT_COHORT",
     "LAPSED_ATTEMPT_RESERVATION_REASON",
     "expire_lapsed_payment_attempts",
     "expire_lapsed_payment_attempts_once",
+    "lapsed_attempt_order_ids",
 ]
