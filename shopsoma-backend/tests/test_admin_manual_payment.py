@@ -720,7 +720,114 @@ async def test_scheduled_sweep_closes_abandoned_checkouts(
 
     # A second sweep finds nothing left to do.
     again = await expire_lapsed_payment_attempts_once(session_factory=_same_session)
-    assert again == {"expired": 0, "skipped": 0, "failed": 0}
+    assert again == {"expired": 0, "released": 0, "skipped": 0, "failed": 0}
+
+
+async def _move_hold_deadline(db_session, order_id, seconds: int):
+    """Set this order's holds to expire ``seconds`` from now (triggers off briefly)."""
+    from sqlalchemy import text
+
+    await db_session.execute(text("SET LOCAL session_replication_role = replica"))
+    await db_session.execute(
+        text(
+            "WITH target AS (SELECT clock_timestamp()+:seconds*interval '1 second' AS at) "
+            "UPDATE stock_reservations SET expires_at=target.at, "
+            "created_at=target.at-ttl_seconds*interval '1 second' FROM target "
+            "WHERE order_id=:order_id AND state='active'"
+        ),
+        {"order_id": order_id, "seconds": seconds},
+    )
+    await db_session.execute(text("SET LOCAL session_replication_role = origin"))
+    await db_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_scheduled_sweep_releases_holds_that_outlive_their_checkout(
+    client, db_session, customer_user, vendor_user, monkeypatch
+):
+    """Hold times shortened between checkout and payment: the checkout's deadline
+    passes before its stock hold's. The hold can't be expired early, so a later
+    sweep has to come back for it, or the customer's payment retry is refused."""
+    from contextlib import asynccontextmanager
+
+    from app.models.stock_payment_persistence import PaymentAttempt, StockReservation
+    from app.services.payments.attempt_expiry import expire_lapsed_payment_attempts_once
+
+    order, _, _, _ = await _enforced_order(
+        client, db_session, vendor_user, customer_user, monkeypatch, quantity=1
+    )
+    attempt_id = await _start_paystack_checkout(
+        client, db_session, customer_user, monkeypatch, order.id
+    )
+    await _age_checkout(db_session, order.id)
+    await _move_hold_deadline(db_session, order.id, 3600)
+
+    @asynccontextmanager
+    async def _same_session():
+        yield db_session
+
+    first = await expire_lapsed_payment_attempts_once(session_factory=_same_session)
+    assert first == {"expired": 1, "released": 0, "skipped": 0, "failed": 0}
+
+    async def _hold_states():
+        db_session.expire_all()
+        return set(
+            await db_session.scalars(
+                select(StockReservation.state).where(StockReservation.order_id == order.id)
+            )
+        )
+
+    assert (await db_session.get(PaymentAttempt, attempt_id)).state == "expired"
+    assert await _hold_states() == {"active"}  # its own deadline hasn't passed yet
+
+    await _move_hold_deadline(db_session, order.id, -60)
+    second = await expire_lapsed_payment_attempts_once(session_factory=_same_session)
+    assert second == {"expired": 0, "released": 1, "skipped": 0, "failed": 0}
+    assert await _hold_states() == {"expired"}
+
+    third = await expire_lapsed_payment_attempts_once(session_factory=_same_session)
+    assert third == {"expired": 0, "released": 0, "skipped": 0, "failed": 0}
+
+
+@pytest.mark.asyncio
+async def test_mark_paid_claims_stock_locks_before_closing_checkouts(
+    client, db_session, admin_user, customer_user, vendor_user, quiet_side_effects, monkeypatch
+):
+    """Two admins marking orders for the same item paid must queue, not deadlock.
+
+    Closing a checkout and taking stock off both claim the item's coordinator
+    lock. It has to be claimed before either, in the same order catalog
+    moderation uses, so check it is already held when the first close runs.
+    """
+    from sqlalchemy import text
+
+    import app.services.payments.manual_payment as manual_payment
+
+    order, product_id, total, _ = await _enforced_order(
+        client, db_session, vendor_user, customer_user, monkeypatch, quantity=1
+    )
+    original = manual_payment.expire_lapsed_payment_attempts
+    claimed_at_expiry: list[set[str]] = []
+
+    async def _checking_expiry(session, **kwargs):
+        rows = await session.execute(
+            text(
+                "SELECT subject_kind FROM stock_payment_lock_coordinator "
+                "WHERE claimed_txid = txid_current() AND subject_id = ANY(:ids)"
+            ),
+            {"ids": [order.id, product_id]},
+        )
+        claimed_at_expiry.append({row.subject_kind for row in rows})
+        return await original(session, **kwargs)
+
+    monkeypatch.setattr(manual_payment, "expire_lapsed_payment_attempts", _checking_expiry)
+
+    response = await _mark_paid(client, admin_user, order, amount=total)
+
+    assert response.status_code == 200, response.text
+    assert claimed_at_expiry and all(
+        kinds == {"order", "product"} for kinds in claimed_at_expiry
+    ), claimed_at_expiry
 
 
 @pytest.mark.asyncio
