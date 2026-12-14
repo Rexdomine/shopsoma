@@ -4,6 +4,7 @@ from celery import Celery
 
 from app.core.config import Settings, settings
 from app.tasks.checkout_outbox import dispatch_checkout_outbox
+from app.tasks.payment_attempt_expiry import expire_lapsed_payment_attempts
 from app.tasks.pending_payment_reminders import dispatch_pending_payment_reminders
 from app.tasks.product_image_storage_cleanup import reconcile_product_image_storage_cleanup
 
@@ -55,6 +56,10 @@ celery_app.conf.update(
             "task": "app.tasks.pending_payment_reminders.dispatch_pending_payment_reminders",
             "schedule": 300.0,
         },
+        "expire-lapsed-payment-attempts": {
+            "task": "app.tasks.payment_attempt_expiry.expire_lapsed_payment_attempts",
+            "schedule": 300.0,
+        },
     },
 )
 celery_app.task(
@@ -69,3 +74,7 @@ celery_app.task(
     name="app.tasks.pending_payment_reminders.dispatch_pending_payment_reminders",
     ignore_result=True,
 )(dispatch_pending_payment_reminders)
+celery_app.task(
+    name="app.tasks.payment_attempt_expiry.expire_lapsed_payment_attempts",
+    ignore_result=True,
+)(expire_lapsed_payment_attempts)

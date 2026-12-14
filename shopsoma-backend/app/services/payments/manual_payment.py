@@ -7,6 +7,7 @@ arrived and release the order to vendors exactly as a verified payment would.
 Safety rules kept here:
 - the amount must equal the order total, so a partial transfer cannot release goods;
 - an order with an open provider checkout is refused (the database also blocks it);
+  a checkout past its deadline is closed first, so an abandoned one cannot block it;
 - a transfer reference can be used once, so one transfer cannot pay two orders;
 - stock-managed items must still be available, so the order is not oversold;
 - every manual payment is written to the audit log with the admin who recorded it.
@@ -26,6 +27,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import DBAPIError
@@ -40,6 +42,7 @@ from app.models.stock_payment_persistence import (
     StockReservation,
     coordinate_catalog_write,
 )
+from app.services.payments.attempt_expiry import expire_lapsed_payment_attempts
 from app.services.checkout.reservations import (
     _lock_and_available,
     release_active_order_reservations,
@@ -53,6 +56,7 @@ OPEN_PROVIDER_ATTEMPT_STATES = ("pending", "call_started", "abandoned_unknown")
 _CENT = Decimal("0.01")
 ENFORCED_STOCK_COHORT = "domestic_checkout_v1"
 RESERVATION_RELEASE_REASON = "manual_payment_recorded"
+LAGOS_TZ = ZoneInfo("Africa/Lagos")
 _STOCK_COLUMNS = {
     "product": (Product, Product.total_stock),
     "product_variant": (ProductVariant, ProductVariant.stock),
@@ -107,6 +111,43 @@ async def _own_active_claim(
         )
     )
     return int(claimed or 0)
+
+
+def _attempt_closes_at(attempt: PaymentAttempt) -> Optional[datetime]:
+    """When the database lets this provider attempt be expired."""
+    if attempt.state == "pending":
+        return attempt.expires_at
+    if attempt.state == "call_started":
+        return attempt.authorization_deadline_at
+    return None
+
+
+def _format_lagos_time(value: datetime) -> str:
+    local = value.astimezone(LAGOS_TZ)
+    hour = local.strftime("%I").lstrip("0") or "12"
+    return f"{hour}:{local:%M} {local:%p} on {local.day} {local:%b} (Lagos time)"
+
+
+def _open_attempt_error(attempt: PaymentAttempt) -> ManualPaymentError:
+    if attempt.state == "abandoned_unknown":
+        return ManualPaymentError(
+            409,
+            "payment_unconfirmed",
+            "Paystack has not yet confirmed whether the customer's card payment for "
+            "this order went through. Check the order in the Paystack dashboard "
+            "before recording another payment.",
+        )
+    closes_at = _attempt_closes_at(attempt)
+    when = (
+        f" It closes at {_format_lagos_time(closes_at)}; try again after that."
+        if closes_at is not None
+        else " Try again once it has closed."
+    )
+    return ManualPaymentError(
+        409,
+        "payment_in_progress",
+        "The customer still has an open Paystack checkout for this order." + when,
+    )
 
 
 def _item_label(item: OrderItem) -> str:
@@ -276,21 +317,19 @@ async def record_manual_payment(
             f"Amount must equal the order total of {currency} {expected:,.2f}.",
         )
 
+    # A checkout the customer abandoned must not block the order for ever.
+    await expire_lapsed_payment_attempts(session, order_ids=[order.id])
     open_attempt = await session.scalar(
-        select(PaymentAttempt.id)
+        select(PaymentAttempt)
         .where(
             PaymentAttempt.order_id == order.id,
             PaymentAttempt.state.in_(OPEN_PROVIDER_ATTEMPT_STATES),
         )
+        .order_by(PaymentAttempt.created_at.desc())
         .limit(1)
     )
     if open_attempt is not None:
-        raise ManualPaymentError(
-            409,
-            "payment_in_progress",
-            "The customer still has an open Paystack checkout for this order. "
-            "Try again once it has expired.",
-        )
+        raise _open_attempt_error(open_attempt)
 
     duplicate = await session.scalar(
         select(AuditLog.entity_id)
@@ -307,6 +346,22 @@ async def record_manual_payment(
             "duplicate_reference",
             "This reference was already used to pay another order.",
         )
+
+    # Other customers' abandoned checkouts on the same items still hold stock
+    # in the database's eyes until they are expired; close the lapsed ones so
+    # the stock write below is not refused. Orders locked elsewhere are left.
+    await expire_lapsed_payment_attempts(
+        session,
+        subjects={
+            (item.inventory_subject_kind, item.inventory_subject_id)
+            for item in order.items
+            if item.inventory_policy == "stock_managed"
+            and item.inventory_subject_kind
+            and item.inventory_subject_id
+        },
+        skip_locked=True,
+        limit=200,
+    )
 
     enforced = order.workflow_cohort == ENFORCED_STOCK_COHORT
     to_deduct: list[OrderItem] = []

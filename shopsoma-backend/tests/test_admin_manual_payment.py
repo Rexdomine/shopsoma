@@ -439,6 +439,290 @@ async def test_cancelling_manually_paid_order_puts_stock_back(
     assert restored.new_values["stock_restored"][0]["quantity"] == 1
 
 
+async def _start_paystack_checkout(client, db_session, customer_user, monkeypatch, order_id):
+    """Customer opens Paystack: the order gets a call_started payment attempt."""
+    from app.api.v1 import payments
+    from app.models.stock_payment_persistence import PaymentAttempt
+
+    monkeypatch.setattr(payments, "PAYSTACK_SECRET_KEY", "sk_test_placeholder")
+
+    class _Response:
+        status_code = 200
+        text = ""
+
+        def __init__(self, reference):
+            self.reference = reference
+
+        def json(self):
+            return {
+                "status": True,
+                "data": {
+                    "authorization_url": "https://paystack.invalid/authorize",
+                    "access_code": "manual",
+                    "reference": self.reference,
+                },
+            }
+
+    class _Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def post(self, _url, **kwargs):
+            return _Response(kwargs["json"]["reference"])
+
+    monkeypatch.setattr(payments.httpx, "AsyncClient", _Client)
+    response = await client.post(
+        "/api/v1/payments/initialize",
+        headers=customer_user["headers"],
+        json={
+            "order_id": str(order_id),
+            "email": customer_user["user"].email,
+            "payment_gateway": "paystack",
+            "currency": "NGN",
+        },
+    )
+    assert response.status_code == 200, response.text
+    db_session.expire_all()
+    attempt = await db_session.scalar(
+        select(PaymentAttempt).where(PaymentAttempt.order_id == order_id)
+    )
+    assert attempt.state == "call_started"
+    return attempt.id
+
+
+async def _age_checkout(db_session, order_id, *, state: str | None = None):
+    """Fixture-only trigger bypass: pretend the checkout was opened two days ago.
+
+    The database clock cannot be moved in a fast test, so the attempt's and the
+    reservations' deadlines are moved back instead. Every transition the test
+    asserts runs after the triggers are back on.
+    """
+    from sqlalchemy import text
+
+    await db_session.execute(text("SET LOCAL session_replication_role = replica"))
+    await db_session.execute(
+        text(
+            "WITH anchor AS (SELECT clock_timestamp()-interval '2 days' AS opened_at) "
+            "UPDATE payment_attempts SET created_at=anchor.opened_at, "
+            "expires_at=anchor.opened_at+payment_window_seconds*interval '1 second', "
+            "authorization_deadline_at=anchor.opened_at"
+            "+(payment_window_seconds+authorization_grace_seconds)*interval '1 second', "
+            "call_started_at=CASE WHEN call_started_at IS NULL THEN NULL ELSE anchor.opened_at END, "
+            "claim_expires_at=CASE WHEN claim_expires_at IS NULL THEN NULL "
+            "ELSE anchor.opened_at+claim_ttl_seconds*interval '1 second' END"
+            " FROM anchor WHERE order_id=:order_id"
+        ),
+        {"order_id": order_id},
+    )
+    if state == "pending":
+        await db_session.execute(
+            text(
+                "UPDATE payment_attempts SET state='pending', lease_token=NULL, "
+                "call_started_at=NULL, claim_expires_at=NULL WHERE order_id=:order_id"
+            ),
+            {"order_id": order_id},
+        )
+    await db_session.execute(
+        text(
+            "WITH anchor AS (SELECT clock_timestamp()-interval '2 days' AS opened_at) "
+            "UPDATE stock_reservations SET created_at=anchor.opened_at, "
+            "expires_at=anchor.opened_at+ttl_seconds*interval '1 second' "
+            "FROM anchor WHERE order_id=:order_id"
+        ),
+        {"order_id": order_id},
+    )
+    await db_session.execute(text("SET LOCAL session_replication_role = origin"))
+    await db_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_mark_paid_refuses_while_paystack_checkout_is_open_and_says_until_when(
+    client, db_session, admin_user, customer_user, vendor_user, quiet_side_effects, monkeypatch
+):
+    from app.models.order import Order, PaymentStatus
+
+    order, product_id, total, initial_stock = await _enforced_order(
+        client, db_session, vendor_user, customer_user, monkeypatch, quantity=1
+    )
+    await _start_paystack_checkout(client, db_session, customer_user, monkeypatch, order.id)
+
+    response = await _mark_paid(client, admin_user, order, amount=total)
+
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "payment_in_progress"
+    assert "It closes at" in detail["message"]
+    assert "(Lagos time)" in detail["message"]
+    refreshed = await db_session.scalar(
+        select(Order).where(Order.id == order.id).execution_options(populate_existing=True)
+    )
+    assert refreshed.payment_status == PaymentStatus.PENDING
+    assert await _stock(db_session, product_id) == initial_stock
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attempt_state", ["call_started", "pending"])
+async def test_mark_paid_closes_a_paystack_checkout_left_open_for_days(
+    client,
+    db_session,
+    admin_user,
+    customer_user,
+    vendor_user,
+    quiet_side_effects,
+    monkeypatch,
+    attempt_state,
+):
+    """Chioma's case: the customer opened Paystack on Saturday and never paid."""
+    from app.models.stock_payment_persistence import PaymentAttempt, StockReservation
+
+    order, product_id, total, initial_stock = await _enforced_order(
+        client, db_session, vendor_user, customer_user, monkeypatch, quantity=1
+    )
+    attempt_id = await _start_paystack_checkout(
+        client, db_session, customer_user, monkeypatch, order.id
+    )
+    await _age_checkout(
+        db_session, order.id, state="pending" if attempt_state == "pending" else None
+    )
+
+    response = await _mark_paid(client, admin_user, order, amount=total)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["payment_status"].upper() == "PAID"
+    db_session.expire_all()
+    attempt = await db_session.get(PaymentAttempt, attempt_id)
+    assert attempt.state == "expired"
+    assert attempt.terminal_at is not None
+    reservations = (
+        await db_session.scalars(
+            select(StockReservation).where(StockReservation.order_id == order.id)
+        )
+    ).all()
+    assert {(r.state, r.terminal_reason) for r in reservations} == {
+        ("expired", "authorization_deadline_elapsed")
+    }
+    assert await _stock(db_session, product_id) == initial_stock - 1
+
+
+async def _place_enforced_order(client, customer_user, address_id, product_id):
+    """Another enforced checkout for an existing product (flags already patched)."""
+    created = await client.post(
+        "/api/v1/orders",
+        headers=customer_user["headers"],
+        json={
+            "items": [{"product_id": str(product_id), "quantity": 1}],
+            "shipping_address_id": str(address_id),
+            "currency": "NGN",
+        },
+    )
+    assert created.status_code == 201, created.text
+    order_id = created.json()["id"]
+    estimated = await client.post(
+        f"/api/v1/orders/{order_id}/checkout-estimates",
+        headers={**customer_user["headers"], "X-Idempotency-Key": f"e-{uuid.uuid4()}"},
+    )
+    assert estimated.status_code == 201, estimated.text
+    estimate = estimated.json()
+    selected = await client.post(
+        f"/api/v1/orders/{order_id}/checkout-estimates/{estimate['id']}"
+        f"/options/{estimate['options'][0]['id']}/select",
+        headers={**customer_user["headers"], "X-Idempotency-Key": f"s-{uuid.uuid4()}"},
+    )
+    assert selected.status_code == 200, selected.text
+    return uuid.UUID(order_id)
+
+
+@pytest.mark.asyncio
+async def test_abandoned_checkouts_on_other_orders_do_not_block_stock(
+    client, db_session, admin_user, customer_user, vendor_user, quiet_side_effects, monkeypatch
+):
+    """Chioma's second case: stock showed available but Mark as paid refused.
+
+    Earlier customers opened Paystack for the same item and never paid. The
+    database kept counting those holds, so taking the item's stock off was
+    refused even though only this order held it.
+    """
+    from app.models.order import Order
+    from app.models.stock_payment_persistence import PaymentAttempt
+
+    order, product_id, total, initial_stock = await _enforced_order(
+        client, db_session, vendor_user, customer_user, monkeypatch, quantity=1
+    )
+    assert initial_stock == 2
+    address_id = await db_session.scalar(
+        select(Order.shipping_address_id).where(Order.id == order.id)
+    )
+    abandoned = []
+    for _ in range(2):
+        other_id = await _place_enforced_order(client, customer_user, address_id, product_id)
+        await _start_paystack_checkout(client, db_session, customer_user, monkeypatch, other_id)
+        await _age_checkout(db_session, other_id)
+        abandoned.append(other_id)
+
+    response = await _mark_paid(client, admin_user, order, amount=total)
+
+    assert response.status_code == 200, response.text
+    assert await _stock(db_session, product_id) == initial_stock - 1
+    db_session.expire_all()
+    states = set(
+        await db_session.scalars(
+            select(PaymentAttempt.state).where(PaymentAttempt.order_id.in_(abandoned))
+        )
+    )
+    assert states == {"expired"}
+
+
+@pytest.mark.asyncio
+async def test_scheduled_sweep_closes_abandoned_checkouts(
+    client, db_session, customer_user, vendor_user, monkeypatch
+):
+    from contextlib import asynccontextmanager
+
+    from app.models.stock_payment_persistence import PaymentAttempt, StockReservation
+    from app.services.payments.attempt_expiry import expire_lapsed_payment_attempts_once
+
+    from app.models.order import Order
+
+    stale_order, product_id, _, _ = await _enforced_order(
+        client, db_session, vendor_user, customer_user, monkeypatch, quantity=1
+    )
+    address_id = await db_session.scalar(
+        select(Order.shipping_address_id).where(Order.id == stale_order.id)
+    )
+    stale_attempt = await _start_paystack_checkout(
+        client, db_session, customer_user, monkeypatch, stale_order.id
+    )
+    await _age_checkout(db_session, stale_order.id)
+    live_order_id = await _place_enforced_order(client, customer_user, address_id, product_id)
+    live_attempt = await _start_paystack_checkout(
+        client, db_session, customer_user, monkeypatch, live_order_id
+    )
+
+    @asynccontextmanager
+    async def _same_session():
+        yield db_session
+
+    counts = await expire_lapsed_payment_attempts_once(session_factory=_same_session)
+
+    assert counts["expired"] == 1 and counts["failed"] == 0
+    db_session.expire_all()
+    assert (await db_session.get(PaymentAttempt, stale_attempt)).state == "expired"
+    assert (await db_session.get(PaymentAttempt, live_attempt)).state == "call_started"
+    stale_holds = set(
+        await db_session.scalars(
+            select(StockReservation.state).where(StockReservation.order_id == stale_order.id)
+        )
+    )
+    assert stale_holds == {"expired"}
+
+    # A second sweep finds nothing left to do.
+    again = await expire_lapsed_payment_attempts_once(session_factory=_same_session)
+    assert again == {"expired": 0, "skipped": 0, "failed": 0}
+
+
 @pytest.mark.asyncio
 async def test_mark_paid_validates_input_and_requires_admin(
     client, db_session, admin_user, customer_user, vendor_user, quiet_side_effects
