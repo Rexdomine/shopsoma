@@ -973,34 +973,47 @@ async def mark_order_paid(
     from app.services.email_service import email_service
     from app.services.orders.vendor_fulfilment import start_verified_order_fulfilment
     from app.services.payments.manual_payment import (
+        MANUAL_PAYMENT_TRIES,
         ManualPaymentError,
         record_manual_payment,
     )
 
-    try:
-        recorded = await record_manual_payment(
-            db,
-            order_id=order_id,
-            admin_id=admin.id,
-            method=payload.method,
-            amount=payload.amount,
-            reference=payload.reference,
-            note=payload.note,
-        )
-        await start_verified_order_fulfilment(db, order_id=order_id)
-        await db.commit()
-    except ManualPaymentError as exc:
-        await db.rollback()
-        raise HTTPException(
-            status_code=exc.status_code,
-            detail={"code": exc.code, "message": exc.message},
-        ) from exc
+    admin_id = admin.id  # a rollback below expires the loaded admin row
+    for attempt in range(1, MANUAL_PAYMENT_TRIES + 1):
+        try:
+            recorded = await record_manual_payment(
+                db,
+                order_id=order_id,
+                admin_id=admin_id,
+                method=payload.method,
+                amount=payload.amount,
+                reference=payload.reference,
+                note=payload.note,
+            )
+            await start_verified_order_fulfilment(db, order_id=order_id)
+            await db.commit()
+            break
+        except ManualPaymentError as exc:
+            await db.rollback()
+            if exc.retryable and attempt < MANUAL_PAYMENT_TRIES:
+                # Another checkout lapsed while this ran; a fresh try closes it.
+                logger.info(
+                    "[Manual Payment] retrying order=%s after try %d: %s",
+                    order_id,
+                    attempt,
+                    exc.code,
+                )
+                continue
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={"code": exc.code, "message": exc.message},
+            ) from exc
 
     order = recorded.order
     logger.info(
         "[Manual Payment] order=%s admin=%s method=%s stock_deducted=%s stock_to_adjust=%s",
         order.order_number,
-        admin.id,
+        admin_id,
         payload.method,
         recorded.stock_deducted,
         recorded.stock_items_to_adjust,
