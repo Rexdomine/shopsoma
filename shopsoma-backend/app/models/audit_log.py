@@ -1,5 +1,5 @@
 """Audit log model"""
-from sqlalchemy import Column, String, DateTime, ForeignKey, Text
+from sqlalchemy import Column, String, DateTime, ForeignKey, Index, Text, text
 from sqlalchemy.dialects.postgresql import UUID, JSONB, INET
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
@@ -11,6 +11,16 @@ from app.core.base import Base
 class AuditLog(Base):
     """Audit log model for tracking critical actions"""
     __tablename__ = "audit_logs"
+    __table_args__ = (
+        # One transfer or receipt reference can pay only one order. Mirrors
+        # migration 2d3e4f5a6b7c; the service also checks first for a clear error.
+        Index(
+            "uq_audit_logs_manual_payment_reference",
+            text("lower(new_values ->> 'reference')"),
+            unique=True,
+            postgresql_where=text("action = 'order_manual_payment_recorded'"),
+        ),
+    )
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
