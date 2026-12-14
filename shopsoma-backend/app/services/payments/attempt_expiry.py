@@ -30,6 +30,7 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import Iterable
+from typing import NamedTuple
 
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -125,19 +126,70 @@ async def _lapsed_attempt_ids(
     return [(row.order_id, row.id) for row in rows]
 
 
-async def lapsed_attempt_order_ids(
+class LapsedAttemptLockScope(NamedTuple):
+    """What expiring a set of lapsed attempts will lock, read before locking it.
+
+    ``attempts`` are the (order_id, attempt_id) pairs to expire. ``order_ids``
+    and ``subjects`` are every order and stock subject the coordinator hook
+    claims when those attempts and their reservations are written, so a caller
+    can claim them all up front in canonical order.
+    """
+
+    attempts: list[tuple[uuid.UUID, uuid.UUID]]
+    order_ids: list[uuid.UUID]
+    subjects: set[tuple[str, uuid.UUID]]
+
+
+_RESERVATION_SUBJECT_COLUMNS = (
+    ("product", StockReservation.product_id),
+    ("product_variant", StockReservation.variant_id),
+    ("size_stock", StockReservation.size_stock_id),
+)
+
+
+async def lapsed_attempt_lock_scope(
     session: AsyncSession,
     *,
-    subjects: Iterable[tuple[str, uuid.UUID]],
+    order_ids: Iterable[uuid.UUID] = (),
+    subjects: Iterable[tuple[str, uuid.UUID]] = (),
     limit: int = 50,
-) -> list[uuid.UUID]:
-    """Orders with a lapsed attempt holding stock on any of these subjects."""
-    seen: dict[uuid.UUID, None] = {}
-    for order_id, _ in await _lapsed_attempt_ids(
-        session, order_ids=None, subjects=subjects, limit=limit
-    ):
-        seen.setdefault(order_id, None)
-    return list(seen)
+) -> LapsedAttemptLockScope:
+    """Lapsed attempts on these orders or holding stock on these subjects.
+
+    Returns them with everything expiring them would lock. The hook expands an
+    attempt into every reservation linked to it, so a checkout that held another
+    item as well claims that item too. Those links are fixed when the attempt
+    is created, so this snapshot stays complete for the attempts it names.
+    """
+    found = [
+        *await _lapsed_attempt_ids(
+            session, order_ids=order_ids, subjects=None, limit=limit
+        ),
+        *await _lapsed_attempt_ids(
+            session, order_ids=None, subjects=subjects, limit=limit
+        ),
+    ]
+    attempts = list(dict.fromkeys(found))
+    order_ids = list(dict.fromkeys(order_id for order_id, _ in attempts))
+    held: set[tuple[str, uuid.UUID]] = set()
+    if attempts:
+        rows = await session.execute(
+            select(*(column for _, column in _RESERVATION_SUBJECT_COLUMNS))
+            .join(
+                PaymentAttemptReservation,
+                PaymentAttemptReservation.reservation_id == StockReservation.id,
+            )
+            .where(
+                PaymentAttemptReservation.attempt_id.in_(
+                    [attempt_id for _, attempt_id in attempts]
+                )
+            )
+        )
+        for row in rows:
+            for (kind, _), subject_id in zip(_RESERVATION_SUBJECT_COLUMNS, row):
+                if subject_id is not None:
+                    held.add((kind, subject_id))
+    return LapsedAttemptLockScope(attempts=attempts, order_ids=order_ids, subjects=held)
 
 
 async def _expire_one(
@@ -276,6 +328,26 @@ async def expire_lapsed_payment_attempts(
     return expired
 
 
+async def expire_lapsed_attempts(
+    session: AsyncSession,
+    attempts: Iterable[tuple[uuid.UUID, uuid.UUID]],
+    *,
+    skip_locked: bool = False,
+) -> int:
+    """Expire exactly these (order_id, attempt_id) pairs if they are still lapsed.
+
+    Use it with :func:`lapsed_attempt_lock_scope` after claiming that scope, so
+    nothing outside the claimed set is locked. Flushes, never commits.
+    """
+    expired = 0
+    for order_id, attempt_id in attempts:
+        if await _expire_one(
+            session, order_id=order_id, attempt_id=attempt_id, skip_locked=skip_locked
+        ):
+            expired += 1
+    return expired
+
+
 async def expire_lapsed_payment_attempts_once(
     *, session_factory=AsyncSessionLocal, limit: int = 100
 ) -> dict[str, int]:
@@ -326,7 +398,9 @@ async def expire_lapsed_payment_attempts_once(
 __all__ = [
     "DOMESTIC_CHECKOUT_COHORT",
     "LAPSED_ATTEMPT_RESERVATION_REASON",
+    "LapsedAttemptLockScope",
+    "expire_lapsed_attempts",
     "expire_lapsed_payment_attempts",
     "expire_lapsed_payment_attempts_once",
-    "lapsed_attempt_order_ids",
+    "lapsed_attempt_lock_scope",
 ]

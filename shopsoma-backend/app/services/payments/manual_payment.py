@@ -44,8 +44,9 @@ from app.models.stock_payment_persistence import (
 )
 from app.services.payments.attempt_expiry import (
     DOMESTIC_CHECKOUT_COHORT,
+    expire_lapsed_attempts,
     expire_lapsed_payment_attempts,
-    lapsed_attempt_order_ids,
+    lapsed_attempt_lock_scope,
 )
 from app.services.checkout.reservations import (
     _lock_and_available,
@@ -166,41 +167,36 @@ def _open_attempt_error(attempt: PaymentAttempt) -> ManualPaymentError:
     )
 
 
-def _subject_ids(items: list[OrderItem], kind: str) -> list[uuid.UUID]:
-    return [
-        item.inventory_subject_id
-        for item in items
-        if item.inventory_subject_kind == kind
-    ]
+def _ids(subjects: set[tuple[str, uuid.UUID]], kind: str) -> list[uuid.UUID]:
+    return sorted(
+        (subject_id for subject_kind, subject_id in subjects if subject_kind == kind),
+        key=str,
+    )
 
 
 async def _claim_stock_coordinator(
-    session: AsyncSession, *, order_ids: list[uuid.UUID], items: list[OrderItem]
+    session: AsyncSession,
+    *,
+    order_ids: list[uuid.UUID],
+    subjects: set[tuple[str, uuid.UUID]],
 ) -> None:
     """Claim the stock/payment coordinator for these orders and items up front.
 
-    Expiring a checkout claims the coordinator for the item it held, and taking
-    stock off claims it again after locking the stock row. Claiming it here,
-    before either, keeps the order the same as catalog moderation uses
-    (coordinator first, then stock rows), so two admins marking orders for the
-    same item paid wait for each other instead of deadlocking.
+    Expiring a checkout claims the coordinator for every item it held, and
+    taking stock off claims it again after locking the stock row. Claiming the
+    whole set here, before either, keeps the order the same as catalog
+    moderation uses (coordinator first, then stock rows), so two admins marking
+    orders for the same item paid wait for each other instead of deadlocking.
+    Raises ValueError when a subject is no longer in the catalog.
     """
-    try:
-        await coordinate_catalog_write(
-            session,
-            order_ids=order_ids,
-            product_ids=_subject_ids(items, "product"),
-            product_variant_ids=_subject_ids(items, "product_variant"),
-            size_stock_ids=_subject_ids(items, "size_stock"),
-            lock_only=True,
-        )
-    except ValueError as exc:
-        raise ManualPaymentError(
-            409,
-            "stock_update_refused",
-            "One of this order's items is no longer in the catalog, so its stock "
-            "can't be checked. Check the order's items and adjust stock by hand.",
-        ) from exc
+    await coordinate_catalog_write(
+        session,
+        order_ids=order_ids,
+        product_ids=_ids(subjects, "product"),
+        product_variant_ids=_ids(subjects, "product_variant"),
+        size_stock_ids=_ids(subjects, "size_stock"),
+        lock_only=True,
+    )
 
 
 def _item_label(item: OrderItem) -> str:
@@ -380,15 +376,38 @@ async def record_manual_payment(
     stock_subjects = {
         (item.inventory_subject_kind, item.inventory_subject_id) for item in stock_items
     }
-    # Lock order: this order's row, then the coordinator for this order, the
-    # other orders whose lapsed checkouts hold the same items, and the items
-    # themselves, and only then any expiry or stock row lock.
-    other_order_ids = await lapsed_attempt_order_ids(
-        session, subjects=stock_subjects, limit=200
+    # Lock order: this order's row, then the coordinator for everything the
+    # checkout closes below can touch (this order, the other orders whose
+    # lapsed checkouts hold the same items, and every item those checkouts
+    # held), and only then any expiry or stock row lock. Nothing outside this
+    # claimed set is expired in this transaction.
+    scope = await lapsed_attempt_lock_scope(
+        session, order_ids=[order.id], subjects=stock_subjects, limit=200
     )
-    await _claim_stock_coordinator(
-        session, order_ids=[order.id, *other_order_ids], items=stock_items
-    )
+    other_attempts = [pair for pair in scope.attempts if pair[0] != order.id]
+    other_order_ids = [order_id for order_id in scope.order_ids if order_id != order.id]
+    try:
+        await _claim_stock_coordinator(
+            session,
+            order_ids=[order.id, *other_order_ids],
+            subjects=stock_subjects | scope.subjects,
+        )
+    except ValueError:
+        # Another checkout held an item that has since left the catalog. Claim
+        # just this order and leave the other checkouts for the sweep.
+        other_attempts = []
+        try:
+            await _claim_stock_coordinator(
+                session, order_ids=[order.id], subjects=stock_subjects
+            )
+        except ValueError as exc:
+            raise ManualPaymentError(
+                409,
+                "stock_update_refused",
+                "One of this order's items is no longer in the catalog, so its "
+                "stock can't be checked. Check the order's items and adjust stock "
+                "by hand.",
+            ) from exc
 
     # A checkout the customer abandoned must not block the order for ever.
     await expire_lapsed_payment_attempts(session, order_ids=[order.id])
@@ -421,11 +440,11 @@ async def record_manual_payment(
         )
 
     # Other customers' abandoned checkouts on the same items still hold stock
-    # in the database's eyes until they are expired; close the lapsed ones so
-    # the stock write below is not refused. Orders locked elsewhere are left.
-    await expire_lapsed_payment_attempts(
-        session, subjects=stock_subjects, skip_locked=True, limit=200
-    )
+    # in the database's eyes until they are expired; close the lapsed ones
+    # found above so the stock write below is not refused. Orders locked
+    # elsewhere are left, and so is a checkout that lapsed after the snapshot
+    # (its hold counts until the sweep or the next attempt closes it).
+    await expire_lapsed_attempts(session, other_attempts, skip_locked=True)
 
     enforced = order.workflow_cohort == ENFORCED_STOCK_COHORT
     to_deduct: list[OrderItem] = []
