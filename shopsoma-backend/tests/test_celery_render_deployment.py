@@ -11,6 +11,7 @@ TASK_NAMES = {
     "app.tasks.checkout_outbox.dispatch_checkout_outbox",
     "app.tasks.product_image_storage_cleanup.reconcile_product_image_storage_cleanup",
     "app.tasks.pending_payment_reminders.dispatch_pending_payment_reminders",
+    "app.tasks.payment_attempt_expiry.expire_lapsed_payment_attempts",
 }
 ROOT = Path(__file__).resolve().parents[2]
 
