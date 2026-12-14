@@ -37,6 +37,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import AsyncSessionLocal
 from app.models.order import Order
+from app.models.product import SizeStock
 from app.models.stock_payment_persistence import (
     PaymentAttempt,
     PaymentAttemptReservation,
@@ -61,7 +62,12 @@ def _lapsed_condition(now):
 
 
 def _leftover_reservation_condition(now):
-    """An active hold past its own deadline whose linked attempts are all expired."""
+    """An active hold past its own deadline whose linked attempts are all expired.
+
+    A hold whose size-stock row was deleted is left out: the database can no
+    longer work out its locks, so writing it would fail on every sweep. It no
+    longer counts against any stock, so leaving it active is harmless.
+    """
 
     def linked_attempts():
         return (
@@ -75,6 +81,12 @@ def _leftover_reservation_condition(now):
         StockReservation.expires_at <= now,
         linked_attempts().where(PaymentAttempt.state == "expired").exists(),
         ~linked_attempts().where(PaymentAttempt.state != "expired").exists(),
+        or_(
+            StockReservation.size_stock_id.is_(None),
+            select(SizeStock.id)
+            .where(SizeStock.id == StockReservation.size_stock_id)
+            .exists(),
+        ),
     )
 
 

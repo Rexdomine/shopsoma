@@ -61,6 +61,9 @@ OPEN_PROVIDER_ATTEMPT_STATES = ("pending", "call_started", "abandoned_unknown")
 _CENT = Decimal("0.01")
 ENFORCED_STOCK_COHORT = "domestic_checkout_v1"
 RESERVATION_RELEASE_REASON = "manual_payment_recorded"
+# How many times the route runs Mark as paid when a checkout that lapsed while
+# it ran made the stock write fail (see ManualPaymentError.retryable).
+MANUAL_PAYMENT_TRIES = 3
 LAGOS_TZ = ZoneInfo("Africa/Lagos")
 _STOCK_COLUMNS = {
     "product": (Product, Product.total_stock),
@@ -70,13 +73,20 @@ _STOCK_COLUMNS = {
 
 
 class ManualPaymentError(Exception):
-    """Business-rule failure safe to show to an admin."""
+    """Business-rule failure safe to show to an admin.
 
-    def __init__(self, status_code: int, code: str, message: str) -> None:
+    ``retryable`` marks a failure that a fresh transaction may not hit: the
+    caller rolls back and runs the whole thing again.
+    """
+
+    def __init__(
+        self, status_code: int, code: str, message: str, *, retryable: bool = False
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.message = message
+        self.retryable = retryable
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,13 +223,20 @@ def _out_of_stock(item: OrderItem, available: int) -> ManualPaymentError:
 
 
 async def _deduct_stock(
-    session: AsyncSession, order: Order, items: list[OrderItem]
+    session: AsyncSession,
+    order: Order,
+    items: list[OrderItem],
+    *,
+    unclaimed_lapsed: bool = False,
 ) -> list[dict]:
     """Release this order's own holds and take its stock off directly.
 
     Returns one deduction record per item: what a cancellation needs to undo it.
     The order_items rows are deliberately not written here: a completed
     domestic checkout's items are bound to their reservation coverage.
+    ``unclaimed_lapsed`` says another checkout on these items has lapsed but
+    was not closed here; if the database then refuses the write, that hold is
+    the likely cause and a fresh try will close it first.
     """
     if not items:
         return []
@@ -273,6 +290,7 @@ async def _deduct_stock(
             "stock_update_refused",
             "Stock could not be taken off for this order, so the payment was not "
             "recorded. Check the items' stock and try again.",
+            retryable=unclaimed_lapsed,
         ) from exc
     return deductions
 
@@ -442,8 +460,8 @@ async def record_manual_payment(
     # Other customers' abandoned checkouts on the same items still hold stock
     # in the database's eyes until they are expired; close the lapsed ones
     # found above so the stock write below is not refused. Orders locked
-    # elsewhere are left, and so is a checkout that lapsed after the snapshot
-    # (its hold counts until the sweep or the next attempt closes it).
+    # elsewhere are left, and so is a checkout that lapsed after the snapshot;
+    # if its hold then blocks the stock write, the route tries again.
     await expire_lapsed_attempts(session, other_attempts, skip_locked=True)
 
     enforced = order.workflow_cohort == ENFORCED_STOCK_COHORT
@@ -463,7 +481,25 @@ async def record_manual_payment(
         else:
             stock_items_to_adjust.append(_item_label(item))
 
-    deductions = await _deduct_stock(session, order, to_deduct)
+    unclaimed_lapsed = False
+    if to_deduct:
+        # A checkout on these items can lapse after the scope was read. Its
+        # hold still counts in the database until it is expired, and its order
+        # can't be claimed now without breaking lock order, so only note it.
+        remaining = await lapsed_attempt_lock_scope(
+            session,
+            subjects={
+                (item.inventory_subject_kind, item.inventory_subject_id)
+                for item in to_deduct
+            },
+            limit=2,
+        )
+        unclaimed_lapsed = any(
+            order_id != order.id for order_id, _ in remaining.attempts
+        )
+    deductions = await _deduct_stock(
+        session, order, to_deduct, unclaimed_lapsed=unclaimed_lapsed
+    )
     stock_deducted = [entry["label"] for entry in deductions]
 
     recorded_at = datetime.now(timezone.utc)

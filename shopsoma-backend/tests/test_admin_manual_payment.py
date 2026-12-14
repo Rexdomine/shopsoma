@@ -894,16 +894,19 @@ async def test_mark_paid_claims_every_item_an_abandoned_checkout_held(
     await _start_paystack_checkout(client, db_session, customer_user, monkeypatch, abandoned_id)
     await _age_checkout(db_session, abandoned_id)
 
-    original = manual_payment.expire_lapsed_payment_attempts
+    original = manual_payment.expire_lapsed_attempts
     claimed_at_expiry: list[set] = []
 
-    async def _checking_expiry(session, **kwargs):
-        claimed_at_expiry.append(
-            await _claimed_here(session, [abandoned_id, product_id, other_product_id])
-        )
-        return await original(session, **kwargs)
+    async def _checking_expiry(session, attempts, **kwargs):
+        # Read the claims on the call that closes the abandoned checkout, before
+        # its flush could claim anything itself.
+        if any(order_id == abandoned_id for order_id, _ in attempts):
+            claimed_at_expiry.append(
+                await _claimed_here(session, [abandoned_id, product_id, other_product_id])
+            )
+        return await original(session, attempts, **kwargs)
 
-    monkeypatch.setattr(manual_payment, "expire_lapsed_payment_attempts", _checking_expiry)
+    monkeypatch.setattr(manual_payment, "expire_lapsed_attempts", _checking_expiry)
 
     response = await _mark_paid(client, admin_user, order, amount=total)
 
@@ -980,6 +983,165 @@ async def test_mark_paid_leaves_checkouts_it_did_not_claim(
     )
     assert state == "call_started"
     assert await _stock(db_session, product_id) == initial_stock - 1
+
+
+@pytest.mark.asyncio
+async def test_mark_paid_tries_again_when_a_checkout_lapses_while_it_runs(
+    client, db_session, admin_user, customer_user, vendor_user, quiet_side_effects, monkeypatch
+):
+    """Checkouts that lapse after the locks are chosen can make the stock write fail.
+
+    Their holds still count in the database, so taking the stock off is refused.
+    Mark as paid then tries again in a fresh transaction, which closes them first.
+    """
+    import app.services.payments.manual_payment as manual_payment
+    from app.models.order import Order
+    from app.models.stock_payment_persistence import PaymentAttempt
+    from app.services.payments.attempt_expiry import LapsedAttemptLockScope
+
+    order, product_id, total, initial_stock = await _enforced_order(
+        client, db_session, vendor_user, customer_user, monkeypatch, quantity=1
+    )
+    assert initial_stock == 2
+    address_id = await db_session.scalar(
+        select(Order.shipping_address_id).where(Order.id == order.id)
+    )
+    late_ids = []
+    for _ in range(2):
+        late_id = await _place_enforced_order(client, customer_user, address_id, product_id)
+        await _start_paystack_checkout(client, db_session, customer_user, monkeypatch, late_id)
+        await _age_checkout(db_session, late_id)
+        late_ids.append(late_id)
+
+    original_scope = manual_payment.lapsed_attempt_lock_scope
+    scope_calls = 0
+
+    async def _first_scope_before_they_lapsed(session, **kwargs):
+        nonlocal scope_calls
+        scope_calls += 1
+        real = await original_scope(session, **kwargs)
+        if scope_calls > 1:
+            return real
+        return LapsedAttemptLockScope(
+            attempts=[pair for pair in real.attempts if pair[0] not in late_ids],
+            order_ids=[order_id for order_id in real.order_ids if order_id not in late_ids],
+            subjects=set(),
+        )
+
+    original_record = manual_payment.record_manual_payment
+    tries: list[str] = []
+
+    async def _counting_record(session, **kwargs):
+        try:
+            result = await original_record(session, **kwargs)
+        except manual_payment.ManualPaymentError as exc:
+            tries.append(f"{exc.code} retryable={exc.retryable}")
+            raise
+        tries.append("recorded")
+        return result
+
+    monkeypatch.setattr(
+        manual_payment, "lapsed_attempt_lock_scope", _first_scope_before_they_lapsed
+    )
+    monkeypatch.setattr(manual_payment, "record_manual_payment", _counting_record)
+
+    response = await _mark_paid(client, admin_user, order, amount=total)
+
+    assert response.status_code == 200, response.text
+    assert tries == ["stock_update_refused retryable=True", "recorded"]
+    assert await _stock(db_session, product_id) == initial_stock - 1
+    db_session.expire_all()
+    states = set(
+        await db_session.scalars(
+            select(PaymentAttempt.state).where(PaymentAttempt.order_id.in_(late_ids))
+        )
+    )
+    assert states == {"expired"}
+
+
+@pytest.mark.asyncio
+async def test_mark_paid_does_not_retry_a_refusal_it_cannot_explain(
+    client, db_session, admin_user, customer_user, vendor_user, quiet_side_effects, monkeypatch
+):
+    """With no lapsed checkout left on the items, a refused stock write is final."""
+    import app.services.payments.manual_payment as manual_payment
+    from sqlalchemy.exc import DBAPIError
+
+    order, _, total, _ = await _enforced_order(
+        client, db_session, vendor_user, customer_user, monkeypatch, quantity=1
+    )
+    calls = 0
+
+    async def _refused(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        raise manual_payment.ManualPaymentError(
+            409,
+            "stock_update_refused",
+            "refused",
+            retryable=kwargs.get("unclaimed_lapsed", False),
+        ) from DBAPIError("UPDATE", {}, Exception("refused"))
+
+    monkeypatch.setattr(manual_payment, "_deduct_stock", _refused)
+
+    response = await _mark_paid(client, admin_user, order, amount=total)
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "stock_update_refused"
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_scheduled_sweep_skips_holds_whose_size_was_deleted(
+    client, db_session, customer_user, vendor_user, monkeypatch
+):
+    """A leftover hold on a size-stock row that was since deleted can't be written:
+    the database can no longer work out its locks. The sweep leaves it instead of
+    failing on it every run; it no longer counts against any stock."""
+    from contextlib import asynccontextmanager
+
+    from sqlalchemy import text
+
+    from app.models.stock_payment_persistence import StockReservation
+    from app.services.payments.attempt_expiry import expire_lapsed_payment_attempts_once
+
+    order, _, _, _ = await _enforced_order(
+        client, db_session, vendor_user, customer_user, monkeypatch, quantity=1
+    )
+    await _start_paystack_checkout(client, db_session, customer_user, monkeypatch, order.id)
+    await _age_checkout(db_session, order.id)
+    await _move_hold_deadline(db_session, order.id, 3600)
+
+    @asynccontextmanager
+    async def _same_session():
+        yield db_session
+
+    first = await expire_lapsed_payment_attempts_once(session_factory=_same_session)
+    assert first["expired"] == 1 and first["failed"] == 0
+
+    # Point the leftover hold at a size-stock row that no longer exists.
+    await db_session.execute(text("SET LOCAL session_replication_role = replica"))
+    await db_session.execute(
+        text(
+            "UPDATE stock_reservations SET size_stock_id=:gone, "
+            "expires_at=clock_timestamp()-interval '1 minute', "
+            "created_at=clock_timestamp()-interval '1 minute'-ttl_seconds*interval '1 second' "
+            "WHERE order_id=:order_id AND state='active'"
+        ),
+        {"order_id": order.id, "gone": uuid.uuid4()},
+    )
+    await db_session.execute(text("SET LOCAL session_replication_role = origin"))
+    await db_session.commit()
+
+    second = await expire_lapsed_payment_attempts_once(session_factory=_same_session)
+    assert second == {"expired": 0, "released": 0, "skipped": 0, "failed": 0}
+    db_session.expire_all()
+    states = set(
+        await db_session.scalars(
+            select(StockReservation.state).where(StockReservation.order_id == order.id)
+        )
+    )
+    assert states == {"active"}
 
 
 @pytest.mark.asyncio
