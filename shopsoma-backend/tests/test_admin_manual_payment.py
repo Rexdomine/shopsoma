@@ -1092,6 +1092,231 @@ async def test_mark_paid_does_not_retry_a_refusal_it_cannot_explain(
 
 
 @pytest.mark.asyncio
+async def test_mark_paid_gives_up_after_three_tries_with_a_pause_between(
+    client, db_session, admin_user, customer_user, vendor_user, quiet_side_effects,
+    monkeypatch, caplog,
+):
+    """A refusal that keeps coming back ends in a 409 after exactly 3 tries."""
+    import logging
+
+    import app.services.payments.manual_payment as manual_payment
+
+    order, product_id, total, initial_stock = await _enforced_order(
+        client, db_session, vendor_user, customer_user, monkeypatch, quantity=1
+    )
+    calls = 0
+    pauses: list[int] = []
+
+    async def _always_refused(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        raise manual_payment.ManualPaymentError(
+            409, "stock_update_refused", "refused", retryable=True
+        )
+
+    async def _pause(attempt):
+        pauses.append(attempt)
+
+    monkeypatch.setattr(manual_payment, "_deduct_stock", _always_refused)
+    monkeypatch.setattr(manual_payment, "retry_pause", _pause)
+
+    with caplog.at_level(logging.WARNING):
+        response = await _mark_paid(client, admin_user, order, amount=total)
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "stock_update_refused"
+    assert calls == manual_payment.MANUAL_PAYMENT_TRIES == 3
+    assert pauses == [1, 2]
+    assert any("giving up" in record.getMessage() for record in caplog.records)
+    assert await _stock(db_session, product_id) == initial_stock
+
+
+def _db_error(message: str, sqlstate: str):
+    from sqlalchemy.exc import DBAPIError
+
+    class _DriverError(Exception):
+        pass
+
+    orig = _DriverError(message)
+    orig.sqlstate = sqlstate
+    return DBAPIError("UPDATE", {}, orig)
+
+
+@pytest.mark.parametrize(
+    "sqlstate,message,unclaimed,unconfirmed,code,retryable",
+    [
+        # A deadlock or lock timeout clears in a fresh transaction.
+        ("40P01", "deadlock detected", False, [], "stock_update_refused", True),
+        ("40001", "could not serialize access", False, [], "stock_update_refused", True),
+        ("55P03", "could not obtain lock", False, [], "stock_update_refused", True),
+        # A hold from a checkout that lapsed mid-run: the retry closes it.
+        ("P0001", "inventory cannot be reduced below active reservations", True, [],
+         "stock_update_refused", True),
+        # A hold from a checkout Paystack never confirmed: no retry clears it.
+        ("P0001", "inventory cannot be reduced below active reservations", False,
+         ["SS-1"], "stock_held_by_unconfirmed_checkout", False),
+        # Any other refusal fails the same way every time.
+        ("P0001", "stock/payment coordinator preflight required", True, [],
+         "stock_update_refused", False),
+        ("23514", "check constraint", True, [], "stock_update_refused", False),
+    ],
+)
+def test_stock_write_error_retries_only_what_a_retry_can_clear(
+    sqlstate, message, unclaimed, unconfirmed, code, retryable
+):
+    from app.services.payments.manual_payment import _stock_write_error
+
+    error = _stock_write_error(
+        _db_error(message, sqlstate),
+        unclaimed_lapsed=unclaimed,
+        unconfirmed_orders=unconfirmed,
+    )
+
+    assert (error.code, error.retryable) == (code, retryable)
+    if unconfirmed:
+        assert "SS-1" in error.message and "Paystack" in error.message
+
+
+@pytest.mark.asyncio
+async def test_mark_paid_does_not_retry_when_other_checkouts_could_not_be_claimed(
+    client, db_session, admin_user, customer_user, vendor_user, quiet_side_effects, monkeypatch
+):
+    """When the other checkouts' items can't be claimed, a retry fails the same way."""
+    import app.services.payments.manual_payment as manual_payment
+    from app.models.order import Order
+
+    order, product_id, total, _ = await _enforced_order(
+        client, db_session, vendor_user, customer_user, monkeypatch, quantity=1
+    )
+    address_id = await db_session.scalar(
+        select(Order.shipping_address_id).where(Order.id == order.id)
+    )
+    other_id = await _place_enforced_order(client, customer_user, address_id, product_id)
+    await _start_paystack_checkout(client, db_session, customer_user, monkeypatch, other_id)
+    await _age_checkout(db_session, other_id)
+
+    original_claim = manual_payment._claim_stock_coordinator
+
+    async def _other_item_gone(session, *, order_ids, subjects):
+        if len(order_ids) > 1:
+            raise ValueError("an item left the catalog")
+        return await original_claim(session, order_ids=order_ids, subjects=subjects)
+
+    seen: list[bool] = []
+
+    async def _refused(*args, **kwargs):
+        seen.append(kwargs.get("unclaimed_lapsed", False))
+        raise manual_payment.ManualPaymentError(
+            409, "stock_update_refused", "refused", retryable=kwargs["unclaimed_lapsed"]
+        )
+
+    monkeypatch.setattr(manual_payment, "_claim_stock_coordinator", _other_item_gone)
+    monkeypatch.setattr(manual_payment, "_deduct_stock", _refused)
+
+    response = await _mark_paid(client, admin_user, order, amount=total)
+
+    assert response.status_code == 409, response.text
+    assert seen == [False]
+
+
+@pytest.mark.asyncio
+async def test_mark_paid_names_the_unconfirmed_checkout_holding_the_stock(
+    client, db_session, admin_user, customer_user, vendor_user, quiet_side_effects, monkeypatch
+):
+    """A card checkout Paystack never confirmed keeps its hold; say which order it is."""
+    from sqlalchemy import text
+
+    import app.services.payments.manual_payment as manual_payment
+    from app.models.order import Order
+
+    order, product_id, total, initial_stock = await _enforced_order(
+        client, db_session, vendor_user, customer_user, monkeypatch, quantity=1
+    )
+    address_id = await db_session.scalar(
+        select(Order.shipping_address_id).where(Order.id == order.id)
+    )
+    unconfirmed = []
+    for _ in range(2):
+        other_id = await _place_enforced_order(client, customer_user, address_id, product_id)
+        await _start_paystack_checkout(client, db_session, customer_user, monkeypatch, other_id)
+        await _age_checkout(db_session, other_id)
+        unconfirmed.append(other_id)
+    # Fixture-only trigger bypass: Paystack never answered these two checkouts.
+    await db_session.execute(text("SET LOCAL session_replication_role = replica"))
+    await db_session.execute(
+        text(
+            "UPDATE payment_attempts SET state='abandoned_unknown', "
+            "terminal_evidence_id=gen_random_uuid(), terminal_at=clock_timestamp() "
+            "WHERE order_id = ANY(:ids)"
+        ),
+        {"ids": unconfirmed},
+    )
+    await db_session.execute(text("SET LOCAL session_replication_role = origin"))
+    await db_session.commit()
+    numbers = set(
+        await db_session.scalars(select(Order.order_number).where(Order.id.in_(unconfirmed)))
+    )
+    tries = 0
+    original_record = manual_payment.record_manual_payment
+
+    async def _counting_record(session, **kwargs):
+        nonlocal tries
+        tries += 1
+        return await original_record(session, **kwargs)
+
+    monkeypatch.setattr(manual_payment, "record_manual_payment", _counting_record)
+
+    response = await _mark_paid(client, admin_user, order, amount=total)
+
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "stock_held_by_unconfirmed_checkout"
+    assert all(number in detail["message"] for number in numbers)
+    assert tries == 1
+    assert await _stock(db_session, product_id) == initial_stock
+
+
+@pytest.mark.asyncio
+async def test_same_reference_cannot_be_recorded_twice_even_past_the_check(
+    client, db_session, admin_user, customer_user, vendor_user, quiet_side_effects, monkeypatch
+):
+    """Two admins, one reference, same moment: the database lets only one through."""
+    from sqlalchemy import func
+
+    import app.services.payments.manual_payment as manual_payment
+    from app.models.audit_log import AuditLog
+
+    first = await _create_order(db_session, customer_user, vendor_user)
+    second = await _create_order(db_session, customer_user, vendor_user)
+    assert (
+        await _mark_paid(client, admin_user, first, reference="TRF-RACE-1")
+    ).status_code == 200
+
+    # The second admin's duplicate check ran before the first payment committed.
+    original_scalar = AsyncSession.scalar
+
+    async def _check_misses_it(self, statement, *args, **kwargs):
+        sql = str(statement)
+        if "audit_logs.entity_id" in sql and "lower(" in sql:
+            return None
+        return await original_scalar(self, statement, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncSession, "scalar", _check_misses_it)
+    response = await _mark_paid(client, admin_user, second, reference="trf-race-1")
+    monkeypatch.setattr(AsyncSession, "scalar", original_scalar)
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "duplicate_reference"
+    db_session.expire_all()
+    recorded = await db_session.scalar(
+        select(func.count())
+        .select_from(AuditLog)
+        .where(AuditLog.action == manual_payment.MANUAL_PAYMENT_AUDIT_ACTION)
+    )
+    assert recorded == 1
+
+
+@pytest.mark.asyncio
 async def test_scheduled_sweep_skips_holds_whose_size_was_deleted(
     client, db_session, customer_user, vendor_user, monkeypatch
 ):

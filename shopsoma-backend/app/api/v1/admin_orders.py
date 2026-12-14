@@ -976,6 +976,7 @@ async def mark_order_paid(
         MANUAL_PAYMENT_TRIES,
         ManualPaymentError,
         record_manual_payment,
+        retry_pause,
     )
 
     admin_id = admin.id  # a rollback below expires the loaded admin row
@@ -996,14 +997,23 @@ async def mark_order_paid(
         except ManualPaymentError as exc:
             await db.rollback()
             if exc.retryable and attempt < MANUAL_PAYMENT_TRIES:
-                # Another checkout lapsed while this ran; a fresh try closes it.
+                # A lock conflict or a checkout that lapsed while this ran; a
+                # fresh try, after a short pause, can get past it.
                 logger.info(
                     "[Manual Payment] retrying order=%s after try %d: %s",
                     order_id,
                     attempt,
                     exc.code,
                 )
+                await retry_pause(attempt)
                 continue
+            if exc.retryable:
+                logger.warning(
+                    "[Manual Payment] giving up on order=%s after %d tries: %s",
+                    order_id,
+                    attempt,
+                    exc.code,
+                )
             raise HTTPException(
                 status_code=exc.status_code,
                 detail={"code": exc.code, "message": exc.message},
