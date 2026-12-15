@@ -8,7 +8,6 @@ and monotonic out-of-order state folding.
 from __future__ import annotations
 
 import base64
-from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
@@ -204,7 +203,7 @@ async def dhl_webhook(
 
         old_status = order.fulfillment_status
         observations: List[TrackingObservation] = []
-        for idx, cp in enumerate(raw_events):
+        for cp in raw_events:
             if not isinstance(cp, dict):
                 continue
             codes = [
@@ -233,7 +232,18 @@ async def dhl_webhook(
                 checkpoint=cp,
                 shipment={"timestamp": shipment_ts},
                 response=payload,
-            ) or (datetime.now(timezone.utc) + timedelta(microseconds=idx))
+            )
+            if observed_at is None:
+                # Without a provider time there is no stable identity for this
+                # checkpoint: a resend would look new and could fold over a later
+                # state (for example put a delivered booking back to exception).
+                # Skip it; DHL's tracking sync still reads the shipment's history.
+                logger.warning(
+                    "[DHL Webhook] Skipping checkpoint %s for %s: no usable timestamp",
+                    code,
+                    tracking_number,
+                )
+                continue
             observations.append(
                 TrackingObservation(
                     provider_status_code=code,

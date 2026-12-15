@@ -645,6 +645,40 @@ async def test_dhl_full_fulfillment_workflow_webhook_and_live_map_simulator(
     assert wh_stale.status_code == 200
     assert len(sent_emails) == email_count_after_delivered
 
+    # A checkpoint with no timestamp has no stable identity, so it is skipped
+    # rather than stamped with the receipt time. Resending it with different
+    # whitespace must not fold an exception over the delivered state.
+    untimed_payload = {
+        "shipments": [
+            {
+                "shipmentTrackingNumber": fake_tracking_no,
+                "events": [
+                    {
+                        "typeCode": "EXCEPTION",
+                        "statusCode": "exception",
+                        "description": "Delivery attempt failed",
+                    }
+                ],
+            }
+        ]
+    }
+    for raw_untimed in (
+        json.dumps(untimed_payload).encode("utf-8"),
+        json.dumps(untimed_payload, indent=2).encode("utf-8"),
+    ):
+        untimed_sig = hmac.new(secret.encode("utf-8"), raw_untimed, hashlib.sha256).hexdigest()
+        wh_untimed = await client.post(
+            "/api/v1/shipping/webhooks/dhl",
+            content=raw_untimed,
+            headers={
+                "Content-Type": "application/json",
+                "X-DHL-Signature": untimed_sig,
+            },
+        )
+        assert wh_untimed.status_code == 200, wh_untimed.text
+        assert wh_untimed.json()["inserted_observations"] == 0
+    assert len(sent_emails) == email_count_after_delivered
+
     final_track = await client.get(
         f"/api/v1/orders/{order.id}/tracking",
         headers={"Authorization": f"Bearer {customer_token}"},
