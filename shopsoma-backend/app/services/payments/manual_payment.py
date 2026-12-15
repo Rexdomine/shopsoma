@@ -22,6 +22,8 @@ stock when they were placed, and made-to-order items have no stock count.
 
 from __future__ import annotations
 
+import asyncio
+import random
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -29,8 +31,8 @@ from decimal import Decimal, InvalidOperation
 from typing import Optional
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select, update
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy import and_, func, or_, select, tuple_, update
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -39,6 +41,7 @@ from app.models.order import FulfillmentStatus, Order, OrderItem, PaymentStatus
 from app.models.product import Product, ProductVariant, SizeStock
 from app.models.stock_payment_persistence import (
     PaymentAttempt,
+    PaymentAttemptReservation,
     StockReservation,
     coordinate_catalog_write,
 )
@@ -61,9 +64,18 @@ OPEN_PROVIDER_ATTEMPT_STATES = ("pending", "call_started", "abandoned_unknown")
 _CENT = Decimal("0.01")
 ENFORCED_STOCK_COHORT = "domestic_checkout_v1"
 RESERVATION_RELEASE_REASON = "manual_payment_recorded"
-# How many times the route runs Mark as paid when a checkout that lapsed while
-# it ran made the stock write fail (see ManualPaymentError.retryable).
+# How many times the route runs Mark as paid when the stock write failed for a
+# reason a fresh transaction can clear (see ManualPaymentError.retryable).
 MANUAL_PAYMENT_TRIES = 3
+# Seconds to wait before a retry, so the lock that caused it has time to clear.
+MANUAL_PAYMENT_RETRY_PAUSE = (0.1, 0.3)
+# Postgres errors a fresh transaction can clear: deadlock, serialization
+# failure, lock not available.
+TRANSIENT_SQLSTATES = frozenset({"40P01", "40001", "55P03"})
+# The stock triggers' refusal when holds still count against the stock.
+STOCK_BELOW_HOLDS_MESSAGE = "inventory cannot be reduced below active reservations"
+# Partial unique index that stops one transfer reference paying two orders.
+MANUAL_REFERENCE_INDEX = "uq_audit_logs_manual_payment_reference"
 LAGOS_TZ = ZoneInfo("Africa/Lagos")
 _STOCK_COLUMNS = {
     "product": (Product, Product.total_stock),
@@ -95,6 +107,27 @@ class ManualPaymentResult:
     stock_deducted: list[str]
     stock_items_to_adjust: list[str]
     deductions: list[dict]
+
+
+async def retry_pause(attempt: int) -> None:
+    """Wait a little before retry ``attempt + 1``, longer after each try."""
+    low, high = MANUAL_PAYMENT_RETRY_PAUSE
+    await asyncio.sleep(random.uniform(low, high) * attempt)
+
+
+def _sqlstate(exc: DBAPIError) -> Optional[str]:
+    """The Postgres error code behind a driver error, if it has one."""
+    orig = getattr(exc, "orig", None)
+    for source in (orig, getattr(orig, "__cause__", None)):
+        for attr in ("sqlstate", "pgcode"):
+            code = getattr(source, attr, None)
+            if isinstance(code, str) and code:
+                return code
+    return None
+
+
+def _is_stock_below_holds(exc: DBAPIError) -> bool:
+    return STOCK_BELOW_HOLDS_MESSAGE in str(getattr(exc, "orig", exc))
 
 
 def normalize_reference(reference: str) -> str:
@@ -228,6 +261,7 @@ async def _deduct_stock(
     items: list[OrderItem],
     *,
     unclaimed_lapsed: bool = False,
+    unconfirmed_orders: Optional[list[str]] = None,
 ) -> list[dict]:
     """Release this order's own holds and take its stock off directly.
 
@@ -236,7 +270,9 @@ async def _deduct_stock(
     domestic checkout's items are bound to their reservation coverage.
     ``unclaimed_lapsed`` says another checkout on these items has lapsed but
     was not closed here; if the database then refuses the write, that hold is
-    the likely cause and a fresh try will close it first.
+    the likely cause and a fresh try will close it first. ``unconfirmed_orders``
+    names other orders whose card checkout Paystack never confirmed and which
+    still hold these items; no retry clears those, so the admin is told.
     """
     if not items:
         return []
@@ -285,14 +321,99 @@ async def _deduct_stock(
                 }
             )
     except DBAPIError as exc:
-        raise ManualPaymentError(
+        raise _stock_write_error(
+            exc,
+            unclaimed_lapsed=unclaimed_lapsed,
+            unconfirmed_orders=unconfirmed_orders or [],
+        ) from exc
+    return deductions
+
+
+def _stock_write_error(
+    exc: DBAPIError, *, unclaimed_lapsed: bool, unconfirmed_orders: list[str]
+) -> ManualPaymentError:
+    """Turn a refused stock write into an admin-facing error.
+
+    Only two causes are worth a fresh try: a lock conflict the database broke
+    (deadlock and the like), and a hold from a checkout that lapsed while this
+    ran. Anything else would fail the same way again.
+    """
+    if _sqlstate(exc) in TRANSIENT_SQLSTATES:
+        return ManualPaymentError(
+            409,
+            "stock_update_refused",
+            "Another update to these items got in the way, so the payment was not "
+            "recorded. Try again.",
+            retryable=True,
+        )
+    below_holds = _is_stock_below_holds(exc)
+    if below_holds and unclaimed_lapsed:
+        return ManualPaymentError(
             409,
             "stock_update_refused",
             "Stock could not be taken off for this order, so the payment was not "
             "recorded. Check the items' stock and try again.",
-            retryable=unclaimed_lapsed,
-        ) from exc
-    return deductions
+            retryable=True,
+        )
+    if below_holds and unconfirmed_orders:
+        orders = ", ".join(unconfirmed_orders)
+        return ManualPaymentError(
+            409,
+            "stock_held_by_unconfirmed_checkout",
+            f"A card checkout that Paystack never confirmed is still holding this "
+            f"stock (order {orders}). Check that order in the Paystack dashboard "
+            f"and settle it before recording this payment.",
+        )
+    return ManualPaymentError(
+        409,
+        "stock_update_refused",
+        "Stock could not be taken off for this order, so the payment was not "
+        "recorded. Check the items' stock and try again.",
+    )
+
+
+async def _unconfirmed_checkout_orders(
+    session: AsyncSession,
+    *,
+    order_id: uuid.UUID,
+    subjects: set[tuple[str, uuid.UUID]],
+) -> list[str]:
+    """Other orders whose unconfirmed card checkout still holds these items.
+
+    The database counts a hold bound to an ``abandoned_unknown`` attempt, or to
+    a legacy ``call_started`` one, however old it is, and nothing here can close
+    those: only a definite answer from Paystack settles them. A plain read.
+    """
+    if not subjects:
+        return []
+    rows = await session.scalars(
+        select(Order.order_number)
+        .join(StockReservation, StockReservation.order_id == Order.id)
+        .join(
+            PaymentAttemptReservation,
+            PaymentAttemptReservation.reservation_id == StockReservation.id,
+        )
+        .join(PaymentAttempt, PaymentAttempt.id == PaymentAttemptReservation.attempt_id)
+        .where(
+            Order.id != order_id,
+            StockReservation.state == "active",
+            tuple_(
+                StockReservation.inventory_subject_kind,
+                StockReservation.inventory_subject_id,
+            ).in_(sorted(subjects, key=lambda pair: (pair[0], str(pair[1])))),
+            or_(
+                PaymentAttempt.state == "abandoned_unknown",
+                and_(
+                    PaymentAttempt.state == "call_started",
+                    PaymentAttempt.workflow_cohort != DOMESTIC_CHECKOUT_COHORT,
+                ),
+            ),
+        )
+        .distinct()
+        .order_by(Order.order_number)
+        .limit(5)
+    )
+    return [str(number) for number in rows]
 
 
 async def manual_stock_to_restore(session: AsyncSession, order_id: uuid.UUID) -> list[dict]:
@@ -404,6 +525,7 @@ async def record_manual_payment(
     )
     other_attempts = [pair for pair in scope.attempts if pair[0] != order.id]
     other_order_ids = [order_id for order_id in scope.order_ids if order_id != order.id]
+    claimed_other_checkouts = True
     try:
         await _claim_stock_coordinator(
             session,
@@ -412,8 +534,10 @@ async def record_manual_payment(
         )
     except ValueError:
         # Another checkout held an item that has since left the catalog. Claim
-        # just this order and leave the other checkouts for the sweep.
+        # just this order and leave the other checkouts for the sweep. A retry
+        # would hit the same missing item, so a refused stock write is final.
         other_attempts = []
+        claimed_other_checkouts = False
         try:
             await _claim_stock_coordinator(
                 session, order_ids=[order.id], subjects=stock_subjects
@@ -482,23 +606,31 @@ async def record_manual_payment(
             stock_items_to_adjust.append(_item_label(item))
 
     unclaimed_lapsed = False
+    unconfirmed_orders: list[str] = []
     if to_deduct:
+        deduct_subjects = {
+            (item.inventory_subject_kind, item.inventory_subject_id)
+            for item in to_deduct
+        }
         # A checkout on these items can lapse after the scope was read. Its
         # hold still counts in the database until it is expired, and its order
         # can't be claimed now without breaking lock order, so only note it.
-        remaining = await lapsed_attempt_lock_scope(
-            session,
-            subjects={
-                (item.inventory_subject_kind, item.inventory_subject_id)
-                for item in to_deduct
-            },
-            limit=2,
-        )
-        unclaimed_lapsed = any(
-            order_id != order.id for order_id, _ in remaining.attempts
+        if claimed_other_checkouts:
+            remaining = await lapsed_attempt_lock_scope(
+                session, subjects=deduct_subjects, limit=2
+            )
+            unclaimed_lapsed = any(
+                order_id != order.id for order_id, _ in remaining.attempts
+            )
+        unconfirmed_orders = await _unconfirmed_checkout_orders(
+            session, order_id=order.id, subjects=deduct_subjects
         )
     deductions = await _deduct_stock(
-        session, order, to_deduct, unclaimed_lapsed=unclaimed_lapsed
+        session,
+        order,
+        to_deduct,
+        unclaimed_lapsed=unclaimed_lapsed,
+        unconfirmed_orders=unconfirmed_orders,
     )
     stock_deducted = [entry["label"] for entry in deductions]
 
@@ -540,7 +672,18 @@ async def record_manual_payment(
             },
         )
     )
-    await session.flush()
+    try:
+        await session.flush()
+    except IntegrityError as exc:
+        # Two admins entered the same reference at the same moment; the unique
+        # index lets only the first one through.
+        if MANUAL_REFERENCE_INDEX in str(exc.orig):
+            raise ManualPaymentError(
+                409,
+                "duplicate_reference",
+                "This reference was already used to pay another order.",
+            ) from exc
+        raise
     return ManualPaymentResult(
         order=order,
         stock_deducted=stock_deducted,
