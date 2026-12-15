@@ -197,3 +197,135 @@ async def test_admin_email_failure_does_not_break_partner_update(db_session: Asy
     await admin_orders._notify_order_status_change(
         db_session, order=order, old_status=FulfillmentStatus.OUT_FOR_DELIVERY
     )
+
+
+async def _claim_count(session: AsyncSession, order_id) -> int:
+    from sqlalchemy import func, select
+
+    from app.models.audit_log import AuditLog
+    from app.services.order_notification_service import ADMIN_DELIVERED_EMAIL_ACTION
+
+    return await session.scalar(
+        select(func.count())
+        .select_from(AuditLog)
+        .where(AuditLog.action == ADMIN_DELIVERED_EMAIL_ACTION, AuditLog.entity_id == order_id)
+    )
+
+
+@pytest.mark.asyncio
+async def test_second_delivery_update_for_same_order_sends_nothing(
+    db_session: AsyncSession, admin_user, customer_user
+):
+    """A webhook and a tracking sync can both report the same delivery: one email only."""
+    order = _order(customer_user["user"].id)
+    db_session.add(order)
+    await db_session.commit()
+
+    email_service = _RecordingEmailService()
+    service = OrderNotificationService(db_session, email_service)
+
+    assert await service.notify_admins_order_delivered(order) is True
+    assert await service.notify_admins_order_delivered(order) is False
+    assert len(email_service.delivered_calls) == 1
+    assert await _claim_count(db_session, order.id) == 1
+
+
+@pytest.mark.asyncio
+async def test_each_order_gets_its_own_email(db_session: AsyncSession, admin_user, customer_user):
+    first = _order(customer_user["user"].id)
+    second = _order(customer_user["user"].id)
+    db_session.add_all([first, second])
+    await db_session.commit()
+
+    email_service = _RecordingEmailService()
+    service = OrderNotificationService(db_session, email_service)
+
+    assert await service.notify_admins_order_delivered(first) is True
+    assert await service.notify_admins_order_delivered(second) is True
+    assert [c["order_number"] for c in email_service.delivered_calls] == [
+        first.order_number,
+        second.order_number,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_delivery_updates_send_one_email(
+    db_session: AsyncSession, admin_user, customer_user
+):
+    """Two sessions reporting the same delivery at the same moment: the database lets one send."""
+    import asyncio
+
+    from sqlalchemy import select
+
+    from tests.conftest import TestSessionLocal
+
+    order = _order(customer_user["user"].id)
+    db_session.add(order)
+    await db_session.commit()
+
+    sent_by = []
+
+    class _SlowRecordingEmailService(_RecordingEmailService):
+        async def send_admin_order_delivered_email(self, **kwargs):
+            await asyncio.sleep(0.05)
+            sent_by.append(kwargs["order_number"])
+            return True
+
+    async def deliver(session: AsyncSession) -> bool:
+        loaded = await session.scalar(select(Order).where(Order.id == order.id))
+        service = OrderNotificationService(session, _SlowRecordingEmailService())
+        return await service.notify_admins_order_delivered(loaded)
+
+    async with TestSessionLocal() as webhook_session, TestSessionLocal() as sync_session:
+        results = await asyncio.gather(deliver(webhook_session), deliver(sync_session))
+
+    assert sorted(results) == [False, True]
+    assert sent_by == [order.order_number]
+    assert await _claim_count(db_session, order.id) == 1
+
+
+class _FailingEmailService(_RecordingEmailService):
+    def __init__(self, *, raise_error: bool):
+        super().__init__()
+        self.raise_error = raise_error
+
+    async def send_admin_order_delivered_email(self, **kwargs):
+        self.delivered_calls.append(kwargs)
+        if self.raise_error:
+            raise RuntimeError("email provider down")
+        return False
+
+
+@pytest.mark.parametrize("raise_error", [False, True])
+@pytest.mark.asyncio
+async def test_failed_send_releases_claim_so_a_retry_can_send(
+    db_session: AsyncSession, admin_user, customer_user, raise_error
+):
+    order = _order(customer_user["user"].id)
+    db_session.add(order)
+    await db_session.commit()
+
+    failing = OrderNotificationService(db_session, _FailingEmailService(raise_error=raise_error))
+    if raise_error:
+        with pytest.raises(RuntimeError):
+            await failing.notify_admins_order_delivered(order)
+    else:
+        assert await failing.notify_admins_order_delivered(order) is False
+    assert await _claim_count(db_session, order.id) == 0
+
+    working_email = _RecordingEmailService()
+    working = OrderNotificationService(db_session, working_email)
+    assert await working.notify_admins_order_delivered(order) is True
+    assert len(working_email.delivered_calls) == 1
+    assert await _claim_count(db_session, order.id) == 1
+
+
+@pytest.mark.asyncio
+async def test_skipped_orders_leave_no_claim(db_session: AsyncSession, admin_user, customer_user):
+    unpaid = _order(customer_user["user"].id, payment_status=PaymentStatus.PENDING)
+    db_session.add(unpaid)
+    await db_session.commit()
+
+    service = OrderNotificationService(db_session, _RecordingEmailService())
+    assert await service.notify_admins_order_delivered(unpaid) is False
+    assert await _claim_count(db_session, unpaid.id) == 0

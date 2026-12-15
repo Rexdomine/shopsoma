@@ -20,6 +20,15 @@ class AuditLog(Base):
             unique=True,
             postgresql_where=text("action = 'order_manual_payment_recorded'"),
         ),
+        # Admins get one "order delivered" email per order, even when a
+        # shipping partner's webhook and a tracking sync record the same
+        # delivery at once. Mirrors migration 3e4f5a6b7c8d.
+        Index(
+            "uq_audit_logs_admin_delivered_email",
+            "entity_id",
+            unique=True,
+            postgresql_where=text("action = 'order_admin_delivered_email_sent'"),
+        ),
     )
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
