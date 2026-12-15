@@ -15,7 +15,7 @@ from app.core.database import get_db
 from app.core.security import verify_password, get_password_hash
 from app.models.user import User
 from app.models.address import Address
-from app.models.order import Order, OrderItem
+from app.models.order import CUSTOMER_ORDER_HISTORY_STATUSES, Order, OrderItem
 from app.models.product import Product
 from app.models.returns import Return, ReturnStatus
 from app.schemas.auth import UserResponse
@@ -329,9 +329,10 @@ async def get_user_orders(
     db: AsyncSession = Depends(get_db)
 ):
     """
-    Get all orders for the current user
+    Get the current user's paid orders (paid or refunded)
 
-    Returns a paginated list of orders for the authenticated user.
+    Returns a paginated list of the authenticated user's paid orders.
+    Unpaid orders are left out, matching the order history page.
 
     - **page**: Page number (default: 1)
     - **page_size**: Items per page (default: 10)
@@ -342,7 +343,10 @@ async def get_user_orders(
     # Get orders with pagination
     result = await db.execute(
         select(Order)
-        .where(Order.customer_id == current_user.id)
+        .where(
+            Order.customer_id == current_user.id,
+            Order.payment_status.in_(CUSTOMER_ORDER_HISTORY_STATUSES),
+        )
         .order_by(Order.created_at.desc())
         .limit(page_size)
         .offset(offset)
