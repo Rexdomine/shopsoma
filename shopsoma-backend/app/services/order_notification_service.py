@@ -1,13 +1,17 @@
 """Order notification service for vendor and customer emails"""
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import delete, select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import selectinload
 from datetime import datetime, timezone
 import logging
+import uuid
 
 from app.models.order import Order, OrderItem, FulfillmentStatus, PaymentStatus
-from app.models.user import User
+from app.core.config import settings
+from app.models.audit_log import AuditLog
+from app.models.user import User, UserRole
 from app.models.vendor import Vendor
 from app.models.vendor_pickup import VendorNotification
 from app.services.email_service import EmailService
@@ -15,6 +19,10 @@ from app.schemas.product import CLEARANCE_LINE_LABEL, SALE_SNAPSHOT_KEYS
 
 # Set up logger
 logger = logging.getLogger(__name__)
+
+# audit_logs action that claims the one admin "order delivered" email per
+# order. A partial unique index (migration 3e4f5a6b7c8d) allows one row per order.
+ADMIN_DELIVERED_EMAIL_ACTION = "order_admin_delivered_email_sent"
 
 
 # Status message mappings for different audiences
@@ -205,6 +213,139 @@ class OrderNotificationService:
         logger.info(f"📊 Notification summary for order {order.order_number}: vendor={vendor_notified}, customer={customer_notified}")
 
         return result
+
+    async def _admin_recipients(self) -> List[Dict[str, str]]:
+        """Active admin users plus the configured ADMIN_EMAIL, without duplicates."""
+        admin_users = (
+            await self.db.execute(
+                select(User).where(User.role == UserRole.ADMIN, User.is_active.is_(True))
+            )
+        ).scalars().all()
+        recipients = [
+            {"email": user.email, "name": user.full_name or "Admin"}
+            for user in admin_users
+            if user.email
+        ]
+        if settings.ADMIN_EMAIL and all(
+            recipient["email"].strip().lower() != settings.ADMIN_EMAIL.strip().lower()
+            for recipient in recipients
+        ):
+            recipients.append({"email": settings.ADMIN_EMAIL, "name": "Admin"})
+        return recipients
+
+    async def _claim_admin_delivered_email(
+        self, order: Order, recipients: List[Dict[str, str]]
+    ) -> Optional[uuid.UUID]:
+        """Claim the one admin delivered email for this order.
+
+        Writes an audit_logs row that the partial unique index allows once per
+        order, and commits it straight away so a concurrent webhook or tracking
+        sync sees it. Returns the claim's id, or None if another update already
+        claimed this order.
+        """
+        claim_id = uuid.uuid4()
+        statement = (
+            pg_insert(AuditLog)
+            .values(
+                id=claim_id,
+                action=ADMIN_DELIVERED_EMAIL_ACTION,
+                entity_type="order",
+                entity_id=order.id,
+                new_values={
+                    "order_number": order.order_number,
+                    "recipients": [r["email"] for r in recipients],
+                    "delivery_provider": order.delivery_provider,
+                },
+            )
+            .on_conflict_do_nothing(
+                index_elements=[AuditLog.entity_id],
+                index_where=text(f"action = '{ADMIN_DELIVERED_EMAIL_ACTION}'"),
+            )
+            .returning(AuditLog.id)
+        )
+        try:
+            claimed = (await self.db.execute(statement)).scalar_one_or_none()
+            await self.db.commit()
+        except Exception:
+            await self.db.rollback()
+            raise
+        return claimed
+
+    async def _release_admin_delivered_email_claim(self, claim_id: uuid.UUID, order_number: str) -> None:
+        """Drop a claim whose email did not go out, so a later delivery update can send it."""
+        try:
+            await self.db.execute(delete(AuditLog).where(AuditLog.id == claim_id))
+            await self.db.commit()
+        except Exception:
+            await self.db.rollback()
+            logger.exception(
+                "[Admin Delivered Email] Could not release claim for order %s", order_number
+            )
+
+    async def notify_admins_order_delivered(self, order: Order) -> bool:
+        """Email Shopsoma admins that a shipping partner reported the order delivered.
+
+        Sent at most once per order: the send is claimed in audit_logs first, so
+        a webhook and a tracking sync reporting the same delivery cannot both
+        send. If no admin receives the email, the claim is released so a later
+        update can try again. Unpaid orders are skipped.
+        """
+        if order.fulfillment_status != FulfillmentStatus.DELIVERED:
+            return False
+        payment_status = getattr(order, "payment_status", None)
+        if payment_status != PaymentStatus.PAID and payment_status != "paid":
+            logger.warning(
+                "[Admin Delivered Email] Skipping order %s: payment status is %s (not paid)",
+                order.order_number,
+                payment_status,
+            )
+            return False
+
+        order = await self._ensure_order_relations_loaded(order)
+        recipients = await self._admin_recipients()
+        if not recipients:
+            logger.warning(
+                "[Admin Delivered Email] No admin recipients for order %s", order.order_number
+            )
+            return False
+
+        # Read everything the email needs before claiming: after the claim is
+        # committed, nothing outside the try below may fail and strand it.
+        customer = getattr(order, "customer", None)
+        order_number = order.order_number
+        email_fields = dict(
+            order_id=str(order.id),
+            order_number=order_number,
+            customer_name=customer.full_name if customer else None,
+            customer_email=customer.email if customer else None,
+            delivered_at=order.delivered_at,
+            delivery_provider=order.delivery_provider,
+            tracking_number=order.tracking_number,
+        )
+
+        claim_id = await self._claim_admin_delivered_email(order, recipients)
+        if claim_id is None:
+            logger.info(
+                "[Admin Delivered Email] Already sent for order %s, skipping", order_number
+            )
+            return False
+
+        try:
+            sent = await self.email_service.send_admin_order_delivered_email(
+                recipients=recipients, **email_fields
+            )
+        except Exception:
+            await self._release_admin_delivered_email_claim(claim_id, order_number)
+            raise
+        if not sent:
+            await self._release_admin_delivered_email_claim(claim_id, order_number)
+        logger.info(
+            "[Admin Delivered Email] Order %s sent=%s recipients=%d",
+            order_number,
+            sent,
+            len(recipients),
+        )
+        return sent
 
     async def _notify_vendors(
         self,

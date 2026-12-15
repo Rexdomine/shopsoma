@@ -162,6 +162,17 @@ async def _notify_order_status_change(
     except Exception:
         logger.exception("Failed to send notifications for order %s", order.id)
 
+    # Shipping partners (DHL, ShipBubble) report delivery through this helper.
+    # It only runs on a real status change, so admins get one email per order.
+    if order.fulfillment_status == FulfillmentStatus.DELIVERED:
+        # Read the id first: a rollback inside the send expires the order, and
+        # reloading it here would fail in async code.
+        order_id = order.id
+        try:
+            await notification_service.notify_admins_order_delivered(order)
+        except Exception:
+            logger.exception("Failed to send admin delivered email for order %s", order_id)
+
 
 # ============================================================================
 # HELPER FUNCTIONS

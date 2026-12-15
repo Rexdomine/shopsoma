@@ -1137,6 +1137,81 @@ class EmailService:
             ) or sent_any
         return sent_any
 
+    async def send_admin_order_delivered_email(
+        self,
+        recipients: List[Dict[str, str]],
+        order_id: str,
+        order_number: str,
+        customer_name: Optional[str],
+        customer_email: Optional[str],
+        delivered_at: Optional[datetime],
+        delivery_provider: Optional[str] = None,
+        tracking_number: Optional[str] = None,
+    ) -> bool:
+        """Tell Shopsoma admins that an order has been delivered to the customer.
+
+        Sent once per order, on the transition into DELIVERED.
+        """
+        if not recipients:
+            return False
+
+        def esc(value: Any) -> str:
+            return html.escape(str(value)) if value not in (None, "") else "—"
+
+        subject = f"Order delivered · {order_number}"
+        if delivered_at is not None:
+            delivered_label = delivered_at.strftime("%d %B %Y · %I:%M %p")
+            if delivered_at.tzinfo is not None:
+                delivered_label = f"{delivered_label} {delivered_at.tzname() or ''}".strip()
+        else:
+            delivered_label = None
+        base_url = (getattr(settings, "FRONTEND_BASE_URL", "") or "").rstrip("/")
+        order_link = f"{base_url}/admin/orders/{quote(str(order_id), safe='')}"
+        provider_row = (
+            f'<p style="margin:4px 0;"><strong>Delivered by:</strong> {esc(delivery_provider)}</p>'
+            if delivery_provider
+            else ""
+        )
+        tracking_row = (
+            f'<p style="margin:4px 0;"><strong>Tracking number:</strong> {esc(tracking_number)}</p>'
+            if tracking_number
+            else ""
+        )
+
+        body_html = f"""
+        <p style="font-size:16px;">Hello Admin,</p>
+        <p>An order has been marked <strong>delivered</strong> to the customer.</p>
+        <div style="margin:24px 0;padding:20px;border:1px solid {BRAND_BORDER};border-radius:10px;background:{BRAND_LIGHT};">
+            <p style="margin:0;"><strong>Order Number:</strong> {esc(order_number)}</p>
+            <p style="margin:4px 0;"><strong>Order ID:</strong> {esc(order_id)}</p>
+            <p style="margin:4px 0;"><strong>Customer:</strong> {esc(customer_name)} ({esc(customer_email)})</p>
+            <p style="margin:4px 0;"><strong>Delivered:</strong> {esc(delivered_label)}</p>
+            {provider_row}
+            {tracking_row}
+        </div>
+        <p style="text-align:center;margin-top:32px;">
+            <a href="{html.escape(order_link, quote=True)}" style="display:inline-block;padding:12px 24px;background:{BRAND_PRIMARY};color:#fff;text-decoration:none;border-radius:999px;font-weight:600;">
+                View Order
+            </a>
+        </p>
+        """
+
+        html_content = self._wrap_email(
+            "Order Delivered",
+            body_html,
+            html.escape(f"Order {order_number} has been delivered."),
+        )
+
+        sent_any = False
+        for recipient in recipients:
+            sent_any = await self.send_email(
+                recipient["email"],
+                recipient.get("name") or "Admin",
+                subject,
+                html_content,
+            ) or sent_any
+        return sent_any
+
     async def send_order_status_update_email(
         self,
         email: str,

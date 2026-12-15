@@ -131,7 +131,7 @@ async def _get_payout_hold_days(db: AsyncSession) -> int:
 
 async def _build_admin_recipients(db: AsyncSession) -> List[dict]:
     result = await db.execute(
-        select(User).where(User.role == UserRole.ADMIN)
+        select(User).where(User.role == UserRole.ADMIN, User.is_active.is_(True))
     )
     admin_users = result.scalars().all()
     recipients = [
