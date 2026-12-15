@@ -1220,8 +1220,27 @@ async def test_mark_paid_does_not_retry_when_other_checkouts_could_not_be_claime
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "unconfirmed_sql",
+    [
+        pytest.param(
+            "state='abandoned_unknown', terminal_evidence_id=gen_random_uuid(), "
+            "terminal_at=clock_timestamp()",
+            id="abandoned_unknown",
+        ),
+        # Older checkouts can carry no cohort at all; NULL must not hide them.
+        pytest.param("workflow_cohort=NULL", id="legacy_call_started_null_cohort"),
+    ],
+)
 async def test_mark_paid_names_the_unconfirmed_checkout_holding_the_stock(
-    client, db_session, admin_user, customer_user, vendor_user, quiet_side_effects, monkeypatch
+    client,
+    db_session,
+    admin_user,
+    customer_user,
+    vendor_user,
+    quiet_side_effects,
+    monkeypatch,
+    unconfirmed_sql,
 ):
     """A card checkout Paystack never confirmed keeps its hold; say which order it is."""
     from sqlalchemy import text
@@ -1244,11 +1263,7 @@ async def test_mark_paid_names_the_unconfirmed_checkout_holding_the_stock(
     # Fixture-only trigger bypass: Paystack never answered these two checkouts.
     await db_session.execute(text("SET LOCAL session_replication_role = replica"))
     await db_session.execute(
-        text(
-            "UPDATE payment_attempts SET state='abandoned_unknown', "
-            "terminal_evidence_id=gen_random_uuid(), terminal_at=clock_timestamp() "
-            "WHERE order_id = ANY(:ids)"
-        ),
+        text(f"UPDATE payment_attempts SET {unconfirmed_sql} WHERE order_id = ANY(:ids)"),
         {"ids": unconfirmed},
     )
     await db_session.execute(text("SET LOCAL session_replication_role = origin"))
