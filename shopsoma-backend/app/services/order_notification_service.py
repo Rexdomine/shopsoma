@@ -1,5 +1,5 @@
 """Order notification service for vendor and customer emails"""
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
@@ -7,7 +7,8 @@ from datetime import datetime, timezone
 import logging
 
 from app.models.order import Order, OrderItem, FulfillmentStatus, PaymentStatus
-from app.models.user import User
+from app.core.config import settings
+from app.models.user import User, UserRole
 from app.models.vendor import Vendor
 from app.models.vendor_pickup import VendorNotification
 from app.services.email_service import EmailService
@@ -205,6 +206,66 @@ class OrderNotificationService:
         logger.info(f"📊 Notification summary for order {order.order_number}: vendor={vendor_notified}, customer={customer_notified}")
 
         return result
+
+    async def _admin_recipients(self) -> List[Dict[str, str]]:
+        """Admin users plus the configured ADMIN_EMAIL, without duplicates."""
+        admin_users = (
+            await self.db.execute(select(User).where(User.role == UserRole.ADMIN))
+        ).scalars().all()
+        recipients = [
+            {"email": user.email, "name": user.full_name or "Admin"}
+            for user in admin_users
+            if user.email
+        ]
+        if settings.ADMIN_EMAIL and all(
+            recipient["email"] != settings.ADMIN_EMAIL for recipient in recipients
+        ):
+            recipients.append({"email": settings.ADMIN_EMAIL, "name": "Admin"})
+        return recipients
+
+    async def notify_admins_order_delivered(self, order: Order) -> bool:
+        """Email Shopsoma admins that a shipping partner reported the order delivered.
+
+        Callers must only invoke this on the transition into DELIVERED, so each
+        order sends it once. Unpaid orders are skipped.
+        """
+        if order.fulfillment_status != FulfillmentStatus.DELIVERED:
+            return False
+        payment_status = getattr(order, "payment_status", None)
+        if payment_status != PaymentStatus.PAID and payment_status != "paid":
+            logger.warning(
+                "[Admin Delivered Email] Skipping order %s: payment status is %s (not paid)",
+                order.order_number,
+                payment_status,
+            )
+            return False
+
+        order = await self._ensure_order_relations_loaded(order)
+        recipients = await self._admin_recipients()
+        if not recipients:
+            logger.warning(
+                "[Admin Delivered Email] No admin recipients for order %s", order.order_number
+            )
+            return False
+
+        customer = getattr(order, "customer", None)
+        sent = await self.email_service.send_admin_order_delivered_email(
+            recipients=recipients,
+            order_id=str(order.id),
+            order_number=order.order_number,
+            customer_name=customer.full_name if customer else None,
+            customer_email=customer.email if customer else None,
+            delivered_at=order.delivered_at,
+            delivery_provider=order.delivery_provider,
+            tracking_number=order.tracking_number,
+        )
+        logger.info(
+            "[Admin Delivered Email] Order %s sent=%s recipients=%d",
+            order.order_number,
+            sent,
+            len(recipients),
+        )
+        return sent
 
     async def _notify_vendors(
         self,
