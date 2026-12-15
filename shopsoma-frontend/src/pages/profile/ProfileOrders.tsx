@@ -293,9 +293,9 @@ export default function ProfileOrders() {
                     <div className="flex justify-between text-sm">
                       <span className="text-gray-600">Payment Status:</span>
                       <span className={`font-semibold ${
-                        selectedOrder.payment_status === 'paid'
+                        selectedOrder.payment_status?.toLowerCase() === 'paid'
                           ? 'text-green-600'
-                          : selectedOrder.payment_status === 'pending'
+                          : selectedOrder.payment_status?.toLowerCase() === 'pending'
                             ? 'text-amber-600'
                             : 'text-red-600'
                       }`}>
