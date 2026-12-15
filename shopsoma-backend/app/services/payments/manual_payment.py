@@ -405,7 +405,7 @@ async def _unconfirmed_checkout_orders(
                 PaymentAttempt.state == "abandoned_unknown",
                 and_(
                     PaymentAttempt.state == "call_started",
-                    PaymentAttempt.workflow_cohort != DOMESTIC_CHECKOUT_COHORT,
+                    PaymentAttempt.workflow_cohort.is_distinct_from(DOMESTIC_CHECKOUT_COHORT),
                 ),
             ),
         )
