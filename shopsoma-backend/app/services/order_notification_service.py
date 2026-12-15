@@ -215,9 +215,11 @@ class OrderNotificationService:
         return result
 
     async def _admin_recipients(self) -> List[Dict[str, str]]:
-        """Admin users plus the configured ADMIN_EMAIL, without duplicates."""
+        """Active admin users plus the configured ADMIN_EMAIL, without duplicates."""
         admin_users = (
-            await self.db.execute(select(User).where(User.role == UserRole.ADMIN))
+            await self.db.execute(
+                select(User).where(User.role == UserRole.ADMIN, User.is_active.is_(True))
+            )
         ).scalars().all()
         recipients = [
             {"email": user.email, "name": user.full_name or "Admin"}

@@ -329,3 +329,32 @@ async def test_skipped_orders_leave_no_claim(db_session: AsyncSession, admin_use
     service = OrderNotificationService(db_session, _RecordingEmailService())
     assert await service.notify_admins_order_delivered(unpaid) is False
     assert await _claim_count(db_session, unpaid.id) == 0
+
+
+@pytest.mark.asyncio
+async def test_deactivated_admins_get_no_delivered_email(
+    db_session: AsyncSession, admin_user, customer_user, monkeypatch
+):
+    from app.models.user import User, UserRole
+
+    monkeypatch.setattr(settings, "ADMIN_EMAIL", "ops@shopsoma.test")
+    db_session.add(
+        User(
+            id=uuid.uuid4(),
+            email="former-admin@shopsoma.test",
+            full_name="Former Admin",
+            role=UserRole.ADMIN,
+            is_active=False,
+            email_verified=True,
+        )
+    )
+    order = _order(customer_user["user"].id)
+    db_session.add(order)
+    await db_session.commit()
+
+    email_service = _RecordingEmailService()
+    service = OrderNotificationService(db_session, email_service)
+
+    assert await service.notify_admins_order_delivered(order) is True
+    emails = {r["email"] for r in email_service.delivered_calls[0]["recipients"]}
+    assert emails == {admin_user["user"].email, "ops@shopsoma.test"}
