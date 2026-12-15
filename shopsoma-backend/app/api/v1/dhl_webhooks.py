@@ -8,7 +8,7 @@ and monotonic out-of-order state folding.
 from __future__ import annotations
 
 import base64
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
@@ -233,7 +233,7 @@ async def dhl_webhook(
                 checkpoint=cp,
                 shipment={"timestamp": shipment_ts},
                 response=payload,
-            ) or (datetime.now(UTC) + timedelta(microseconds=idx))
+            ) or (datetime.now(timezone.utc) + timedelta(microseconds=idx))
             observations.append(
                 TrackingObservation(
                     provider_status_code=code,
