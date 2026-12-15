@@ -37,6 +37,12 @@ class PaymentStatus(str, enum.Enum):
     REFUNDED = "REFUNDED"
 
 
+# Payment statuses a customer sees in their own order lists by default.
+# Refunded orders stay visible because they were paid; unpaid orders stay
+# reachable by direct link (e.g. the payment reminder email).
+CUSTOMER_ORDER_HISTORY_STATUSES = (PaymentStatus.PAID, PaymentStatus.REFUNDED)
+
+
 class FulfillmentStatus(str, enum.Enum):
     """Fulfillment status enum - unified order lifecycle"""
 

@@ -20,7 +20,13 @@ import logging
 from app.core.database import get_db
 from app.services.vendor_visibility import customer_visible_vendor_product_filter
 from app.models.user import User, UserRole
-from app.models.order import Order, OrderItem, PaymentStatus, FulfillmentStatus
+from app.models.order import (
+    CUSTOMER_ORDER_HISTORY_STATUSES,
+    FulfillmentStatus,
+    Order,
+    OrderItem,
+    PaymentStatus,
+)
 from app.models.product import (
     Product,
     ProductVariant,
@@ -1975,12 +1981,19 @@ async def list_orders(
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Get orders for the authenticated user
+    Get orders for the authenticated user.
+
+    Without ``status`` this is the customer's order history, which shows
+    paid orders only (refunded orders stay visible because they were paid).
+    Unpaid orders are still reachable by direct link, e.g. from the payment
+    reminder email. Pass ``status`` to list one payment status explicitly.
     """
     query = select(Order).where(Order.customer_id == current_user.id)
 
     if status:
         query = query.where(Order.payment_status == status)
+    else:
+        query = query.where(Order.payment_status.in_(CUSTOMER_ORDER_HISTORY_STATUSES))
 
     # Get total count
     count_query = select(func.count()).select_from(query.subquery())
