@@ -227,7 +227,8 @@ class OrderNotificationService:
             if user.email
         ]
         if settings.ADMIN_EMAIL and all(
-            recipient["email"] != settings.ADMIN_EMAIL for recipient in recipients
+            recipient["email"].strip().lower() != settings.ADMIN_EMAIL.strip().lower()
+            for recipient in recipients
         ):
             recipients.append({"email": settings.ADMIN_EMAIL, "name": "Admin"})
         return recipients
@@ -308,33 +309,39 @@ class OrderNotificationService:
             )
             return False
 
+        # Read everything the email needs before claiming: after the claim is
+        # committed, nothing outside the try below may fail and strand it.
+        customer = getattr(order, "customer", None)
+        order_number = order.order_number
+        email_fields = dict(
+            order_id=str(order.id),
+            order_number=order_number,
+            customer_name=customer.full_name if customer else None,
+            customer_email=customer.email if customer else None,
+            delivered_at=order.delivered_at,
+            delivery_provider=order.delivery_provider,
+            tracking_number=order.tracking_number,
+        )
+
         claim_id = await self._claim_admin_delivered_email(order, recipients)
         if claim_id is None:
             logger.info(
-                "[Admin Delivered Email] Already sent for order %s, skipping", order.order_number
+                "[Admin Delivered Email] Already sent for order %s, skipping", order_number
             )
             return False
 
-        customer = getattr(order, "customer", None)
         try:
             sent = await self.email_service.send_admin_order_delivered_email(
-                recipients=recipients,
-                order_id=str(order.id),
-                order_number=order.order_number,
-                customer_name=customer.full_name if customer else None,
-                customer_email=customer.email if customer else None,
-                delivered_at=order.delivered_at,
-                delivery_provider=order.delivery_provider,
-                tracking_number=order.tracking_number,
+                recipients=recipients, **email_fields
             )
         except Exception:
-            await self._release_admin_delivered_email_claim(claim_id, order.order_number)
+            await self._release_admin_delivered_email_claim(claim_id, order_number)
             raise
         if not sent:
-            await self._release_admin_delivered_email_claim(claim_id, order.order_number)
+            await self._release_admin_delivered_email_claim(claim_id, order_number)
         logger.info(
             "[Admin Delivered Email] Order %s sent=%s recipients=%d",
-            order.order_number,
+            order_number,
             sent,
             len(recipients),
         )

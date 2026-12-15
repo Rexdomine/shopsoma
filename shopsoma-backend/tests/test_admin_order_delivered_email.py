@@ -358,3 +358,69 @@ async def test_deactivated_admins_get_no_delivered_email(
     assert await service.notify_admins_order_delivered(order) is True
     emails = {r["email"] for r in email_service.delivered_calls[0]["recipients"]}
     assert emails == {admin_user["user"].email, "ops@shopsoma.test"}
+
+
+@pytest.mark.asyncio
+async def test_shipbubble_webhook_route_sends_one_admin_email_per_order(
+    client, db_session: AsyncSession, admin_user, customer_user, monkeypatch
+):
+    """Drive the real signed ShipBubble webhook: one admin email and one claim, repeats send nothing."""
+    import hashlib
+    import hmac
+    import json
+
+    from app.models.shipbubble_shipment import ShipbubbleShipment
+
+    api_key = "sb_sandbox_delivered_email_route_test"
+    monkeypatch.setattr(settings, "SHIPBUBBLE_API_KEY", api_key)
+    sent = []
+
+    async def record_delivered(self, **kwargs):
+        sent.append(kwargs["order_number"])
+        return True
+
+    async def quiet_send(self, *args, **kwargs):
+        return True
+
+    monkeypatch.setattr(EmailService, "send_admin_order_delivered_email", record_delivered)
+    monkeypatch.setattr(EmailService, "send_email", quiet_send)
+
+    order = _order(customer_user["user"].id, status=FulfillmentStatus.IN_TRANSIT)
+    order.delivered_at = None
+    order.delivery_provider = "shipbubble:GIG Logistics"
+    db_session.add(order)
+    await db_session.flush()
+    db_session.add(
+        ShipbubbleShipment(
+            id=uuid.uuid4(),
+            order_id=order.id,
+            request_token="tok_dlv_route",
+            courier_id="gigl",
+            service_code="gigl",
+            courier_name="GIG Logistics",
+            shipbubble_order_id="SB-DLV-ROUTE",
+            status="in_transit",
+            shipping_fee=Decimal("0.00"),
+            currency="NGN",
+        )
+    )
+    await db_session.commit()
+
+    async def deliver(nonce: str):
+        body = json.dumps(
+            {"event": "shipment.status.changed", "order_id": "SB-DLV-ROUTE", "status": "delivered", "n": nonce}
+        ).encode("utf-8")
+        signature = hmac.new(api_key.encode("utf-8"), body, hashlib.sha512).hexdigest()
+        return await client.post(
+            "/api/v1/shipping/webhooks/shipbubble",
+            content=body,
+            headers={"x-ship-signature": signature},
+        )
+
+    assert (await deliver("first")).status_code == 200
+    assert (await deliver("second")).status_code == 200
+
+    await db_session.refresh(order)
+    assert order.fulfillment_status == FulfillmentStatus.DELIVERED
+    assert sent == [order.order_number]
+    assert await _claim_count(db_session, order.id) == 1
