@@ -53,9 +53,10 @@ STATUS_INFO: List[Tuple[str, str, str]] = [
     ("hard_bounced", "Bounced", "The recipient's mail server rejected the address. The email was not delivered."),
     ("blocked", "Blocked", "The email provider did not send it, usually because the address bounced or complained before."),
     ("invalid", "Invalid address", "The address is not a valid email address. The email was not sent."),
+    ("bounced", "Bounced", "The recipient's mail server refused the email. See the provider's reason below."),
     ("error", "Not sent", "The email provider hit an error and did not send the email."),
     ("spam", "Marked as spam", "The email was delivered, and the recipient marked it as spam."),
-    ("opened", "Opened", "The email was delivered and opened."),
+    ("opened", "Opened", "The email was delivered and opened. Some work email systems open links and images automatically to scan them."),
     ("delivered", "Delivered", "The recipient's mail server accepted the email. If they can't see it, it may be in spam, junk or another folder."),
     ("soft_bounced", "Not delivered (temporary)", "The recipient's mail server refused it for now, for example a full mailbox, and retries ran out."),
     ("deferred", "Delayed", "The recipient's mail server asked to try later. The email provider keeps retrying for a while."),
@@ -67,7 +68,7 @@ _STATUS_TEXT = {status: (label, detail) for status, label, detail in STATUS_INFO
 
 EVENT_TO_STATUS: Dict[str, str] = {
     "hardBounces": "hard_bounced",
-    "bounces": "hard_bounced",
+    "bounces": "bounced",
     "blocked": "blocked",
     "invalid": "invalid",
     "error": "error",
@@ -189,7 +190,8 @@ async def lookup_email_delivery(
 
     Raises EmailProviderUnavailable / EmailProviderError from the email service.
     """
-    normalized = email.strip().lower()
+    # Trim only: ShopSoma keeps addresses as customers typed them, so keep the case.
+    normalized = email.strip()
     days = max(1, min(int(days), MAX_LOOKUP_DAYS))
     service = email_service or email_service_module.email_service
     raw_events = await anyio.to_thread.run_sync(

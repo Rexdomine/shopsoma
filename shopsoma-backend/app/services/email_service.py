@@ -369,6 +369,7 @@ class EmailService:
             if sending_configuration is not None:
                 configuration.host = sending_configuration.host
             client = brevo_python.ApiClient(configuration)
+            # Relies on brevo-python 1.2.0 building a urllib3 2.x PoolManager per ApiClient.
             client.rest_client.pool_manager.connection_pool_kw["retries"] = False
             self._events_api_instance = brevo_python.TransactionalEmailsApi(client)
         return self._events_api_instance

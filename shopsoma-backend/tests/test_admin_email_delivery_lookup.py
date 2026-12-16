@@ -77,6 +77,7 @@ def test_hard_bounce_beats_everything_and_keeps_reason():
         (["requests", "blocked"], "blocked"),
         (["requests", "invalid"], "invalid"),
         (["requests", "error"], "error"),
+        (["requests", "bounces"], "bounced"),
         (["requests", "delivered", "unsubscribed"], "delivered"),
         (["unsubscribed"], "unknown"),
         (["somethingNewFromBrevo"], "unknown"),
@@ -252,11 +253,11 @@ async def test_admin_sees_summarised_messages(client, admin_user, fake_brevo):
 
     assert response.status_code == 200, response.text
     body = response.json()
-    assert body["email"] == CUSTOMER
+    assert body["email"] == "Shopper@example.com"  # domain normalised, local part kept
     assert body["days"] == 14
     assert body["total_events"] == 4
     assert body["truncated"] is False
-    assert fake_brevo.calls == [{"email": CUSTOMER, "days": 14, "limit": MAX_EVENTS}]
+    assert fake_brevo.calls == [{"email": "Shopper@example.com", "days": 14, "limit": MAX_EVENTS}]
     statuses = {m["message_id"]: (m["status"], m["reason"]) for m in body["messages"]}
     assert statuses == {"<receipt>": ("delivered", None), "<confirm>": ("hard_bounced", "550 5.1.1 user unknown")}
     assert body["messages"][0]["message_id"] == "<confirm>"  # newest first

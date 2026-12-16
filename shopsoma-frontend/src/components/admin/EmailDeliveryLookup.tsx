@@ -4,6 +4,7 @@ import { Loader2, Mail } from 'lucide-react';
 import {
   lookupEmailDelivery,
   type EmailDeliveryLookup as EmailDeliveryLookupResult,
+  type EmailDeliveryMessage,
   type EmailDeliveryStatus,
 } from '../../services/settingsService';
 
@@ -14,7 +15,7 @@ type ApiError = { code?: string; response?: { status?: number; data?: { detail?:
 
 function errorMessage(err: unknown): string {
   const apiError = err as ApiError | undefined;
-  if (apiError?.code === 'ECONNABORTED') return 'The email provider took too long to answer. Please try again in a minute.';
+  if (apiError?.code === 'ECONNABORTED' || apiError?.code === 'ETIMEDOUT') return 'The email provider took too long to answer. Please try again in a minute.';
   const response = apiError?.response;
   const detail = response?.data?.detail;
   if (typeof detail === 'string' && detail.trim()) return detail;
@@ -37,10 +38,16 @@ function summaryText(lookup: EmailDeliveryLookupResult): string {
   return `${count} ${count === 1 ? 'email' : 'emails'} to ${lookup.email} in the last ${lookup.days} days, newest first.`;
 }
 
+function sentLine(message: EmailDeliveryMessage): string {
+  const sent = message.events.find((item) => item.event === 'requests');
+  return sent ? `Sent ${formatTime(sent.occurred_at)}` : `First record ${formatTime(message.first_event_at)}`;
+}
+
 const STATUS_STYLES: Record<EmailDeliveryStatus, string> = {
   hard_bounced: 'bg-red-50 text-red-800 ring-red-200',
   blocked: 'bg-red-50 text-red-800 ring-red-200',
   invalid: 'bg-red-50 text-red-800 ring-red-200',
+  bounced: 'bg-red-50 text-red-800 ring-red-200',
   error: 'bg-red-50 text-red-800 ring-red-200',
   spam: 'bg-amber-50 text-amber-800 ring-amber-200',
   soft_bounced: 'bg-amber-50 text-amber-800 ring-amber-200',
@@ -154,7 +161,7 @@ export default function EmailDeliveryLookup() {
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="min-w-0">
                     <p className="break-words text-sm font-semibold text-slate-900">{message.subject || '(no subject recorded)'}</p>
-                    <p className="mt-0.5 text-xs text-slate-500">Sent {formatTime(message.first_event_at)}</p>
+                    <p className="mt-0.5 text-xs text-slate-500">{sentLine(message)}</p>
                   </div>
                   <span className={`shrink-0 rounded-full px-2.5 py-1 text-xs font-semibold ring-1 ${STATUS_STYLES[message.status] ?? STATUS_STYLES.unknown}`}>
                     {message.status_label}

@@ -325,6 +325,7 @@ export type EmailDeliveryStatus =
   | 'hard_bounced'
   | 'blocked'
   | 'invalid'
+  | 'bounced'
   | 'error'
   | 'spam'
   | 'opened'

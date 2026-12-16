@@ -9,6 +9,7 @@ EmailDeliveryStatus = Literal[
     "hard_bounced",
     "blocked",
     "invalid",
+    "bounced",
     "error",
     "spam",
     "opened",
