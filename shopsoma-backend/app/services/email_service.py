@@ -3,6 +3,7 @@ Email Service using Brevo (formerly SendinBlue)
 Handles all transactional email sending for the platform
 """
 import html
+import json
 import logging
 from typing import Optional, Dict, Any, List
 from datetime import datetime
@@ -50,6 +51,18 @@ PRODUCT_PLACEHOLDER = _load_data_uri(
     "product-placeholder.png",
     "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
 )
+
+class EmailProviderUnavailable(Exception):
+    """The email provider (Brevo) is not configured on this server."""
+
+
+class EmailProviderError(Exception):
+    """The email provider answered with an error or could not be reached."""
+
+    def __init__(self, status_code: Optional[int] = None):
+        self.status_code = status_code
+        super().__init__(f"Email provider error (status={status_code})")
+
 
 CURRENCY_SYMBOLS = {
     "NGN": "₦",
@@ -340,6 +353,50 @@ class EmailService:
             import traceback
             logger.error(traceback.format_exc())
             return False
+
+    def fetch_email_events(self, email: str, days: int, limit: int) -> List[Dict[str, Any]]:
+        """Read Brevo's transactional event log for one recipient (blocking call).
+
+        Uses the same Brevo client and API key as send_email. The raw JSON is parsed
+        here instead of through the SDK models, because those models reject event
+        names they don't know and Brevo adds new ones over time.
+
+        Raises EmailProviderUnavailable when Brevo isn't configured, and
+        EmailProviderError when Brevo answers with an error.
+        """
+        api_key = getattr(settings, "BREVO_API_KEY", "") or ""
+        if not self.enabled or self.api_instance is None or not api_key:
+            raise EmailProviderUnavailable("Brevo is not configured on this server")
+
+        try:
+            response = self.api_instance.get_email_event_report(
+                email=email,
+                days=days,
+                limit=limit,
+                sort="desc",
+                _preload_content=False,
+                _request_timeout=20,
+            )
+            raw = response.data
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8")
+            payload = json.loads(raw or "{}")
+        except ApiException as e:
+            # Never log or return e.body/headers: keep provider responses out of logs.
+            status_code = getattr(e, "status", None)
+            logger.error("Brevo event report failed: status=%s reason=%s", status_code, getattr(e, "reason", ""))
+            raise EmailProviderError(status_code) from None
+        except (ValueError, TypeError) as e:
+            logger.error("Brevo event report returned unreadable data: %s", type(e).__name__)
+            raise EmailProviderError(None) from None
+        except Exception as e:  # network errors from urllib3 and the like
+            logger.error("Brevo event report request failed: %s", type(e).__name__)
+            raise EmailProviderError(None) from None
+
+        events = payload.get("events") if isinstance(payload, dict) else None
+        if not isinstance(events, list):
+            return []
+        return [event for event in events if isinstance(event, dict)]
 
     async def send_welcome_email(self, email: str, name: str) -> bool:
         subject = "Welcome to Shopsoma"

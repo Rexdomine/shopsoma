@@ -319,3 +319,48 @@ export const updateCheckoutHoldSettings = async (
   settings: CheckoutHoldSettingsUpdate,
 ): Promise<CheckoutHoldSettings> =>
   (await api.put<CheckoutHoldSettings>('/settings/admin/checkout-hold', settings)).data;
+
+// Email delivery lookup (read-only, live from the email provider)
+export type EmailDeliveryStatus =
+  | 'hard_bounced'
+  | 'blocked'
+  | 'invalid'
+  | 'error'
+  | 'spam'
+  | 'opened'
+  | 'delivered'
+  | 'soft_bounced'
+  | 'deferred'
+  | 'sent'
+  | 'unknown';
+
+export interface EmailDeliveryEvent {
+  event: string;
+  label: string;
+  occurred_at: string | null;
+  reason: string | null;
+}
+
+export interface EmailDeliveryMessage {
+  message_id: string | null;
+  subject: string | null;
+  status: EmailDeliveryStatus;
+  status_label: string;
+  status_detail: string;
+  reason: string | null;
+  first_event_at: string | null;
+  last_event_at: string | null;
+  events: EmailDeliveryEvent[];
+}
+
+export interface EmailDeliveryLookup {
+  email: string;
+  days: number;
+  checked_at: string;
+  messages: EmailDeliveryMessage[];
+  total_events: number;
+  truncated: boolean;
+}
+
+export const lookupEmailDelivery = async (email: string, days: number): Promise<EmailDeliveryLookup> =>
+  (await api.get<EmailDeliveryLookup>('/settings/admin/email-delivery', { params: { email, days } })).data;

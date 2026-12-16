@@ -108,7 +108,7 @@ jobs:
         continue-on-error: true
 
       - name: Test product image uploads
-        run: npm test -- src/services/__tests__/adminProductUpload.test.ts src/pages/admin/AdminProductEdit.images.test.tsx --maxWorkers=1 --minWorkers=1
+        run: npm test -- src/services/__tests__/adminProductUpload.test.ts src/pages/admin/AdminProductEdit.images.test.tsx src/components/admin/__tests__/EmailDeliveryLookup.test.tsx --maxWorkers=1 --minWorkers=1
 
       - name: Build frontend
         run: npm run build
