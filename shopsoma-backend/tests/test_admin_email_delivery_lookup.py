@@ -134,7 +134,7 @@ def _service_with(api, monkeypatch, key="test-key"):
     monkeypatch.setattr(settings, "BREVO_API_KEY", key)
     service = EmailService()
     service.enabled = True
-    service.api_instance = api
+    service._events_api_instance = api
     return service
 
 
@@ -319,3 +319,15 @@ async def test_lookup_log_masks_customer_address(client, admin_user, fake_brevo,
     assert response.status_code == 200
     assert CUSTOMER not in caplog.text
     assert "s***@example.com" in caplog.text
+
+
+def test_events_client_never_retries_and_follows_sending_host(monkeypatch):
+    monkeypatch.setattr(settings, "BREVO_API_KEY", "test-key")
+    service = EmailService()
+    service.api_instance.api_client.configuration.host = "http://127.0.0.1:9/v3"
+    api = service._events_api()
+    assert api.api_client.rest_client.pool_manager.connection_pool_kw["retries"] is False
+    assert api.api_client.configuration.host == "http://127.0.0.1:9/v3"
+    assert service._events_api() is api  # built once
+    # The sending client keeps its default retry behaviour.
+    assert "retries" not in service.api_instance.api_client.rest_client.pool_manager.connection_pool_kw

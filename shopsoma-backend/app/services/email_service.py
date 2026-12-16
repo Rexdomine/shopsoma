@@ -76,6 +76,7 @@ class EmailService:
     def __init__(self):
         """Initialize Brevo API client"""
         self.enabled = BREVO_AVAILABLE
+        self._events_api_instance = None
 
         if not BREVO_AVAILABLE:
             logger.warning("EmailService initialized but Brevo SDK is not available - emails will not be sent")
@@ -354,6 +355,24 @@ class EmailService:
             logger.error(traceback.format_exc())
             return False
 
+    def _events_api(self):
+        """Brevo client used only for reading event logs.
+
+        Separate from the sending client so its settings can differ: urllib3 would
+        otherwise retry a timed-out read 3 more times, turning a slow 20s answer
+        into 80s+ while the admin waits. Sending keeps its own retry behaviour.
+        """
+        if self._events_api_instance is None:
+            configuration = brevo_python.Configuration()
+            configuration.api_key['api-key'] = settings.BREVO_API_KEY
+            sending_configuration = getattr(getattr(self.api_instance, "api_client", None), "configuration", None)
+            if sending_configuration is not None:
+                configuration.host = sending_configuration.host
+            client = brevo_python.ApiClient(configuration)
+            client.rest_client.pool_manager.connection_pool_kw["retries"] = False
+            self._events_api_instance = brevo_python.TransactionalEmailsApi(client)
+        return self._events_api_instance
+
     def fetch_email_events(self, email: str, days: int, limit: int) -> List[Dict[str, Any]]:
         """Read Brevo's transactional event log for one recipient (blocking call).
 
@@ -369,7 +388,7 @@ class EmailService:
             raise EmailProviderUnavailable("Brevo is not configured on this server")
 
         try:
-            response = self.api_instance.get_email_event_report(
+            response = self._events_api().get_email_event_report(
                 email=email,
                 days=days,
                 limit=limit,
