@@ -187,7 +187,7 @@ def test_fetch_maps_network_error(monkeypatch):
         _service_with(api, monkeypatch).fetch_email_events(CUSTOMER, 30, 10)
 
 
-# --- GET /settings/admin/email-delivery ---------------------------------------
+# --- POST /settings/admin/email-delivery ---------------------------------------
 
 @pytest.fixture
 def fake_brevo(monkeypatch):
@@ -205,19 +205,19 @@ def fake_brevo(monkeypatch):
 
 
 async def test_requires_login(client, fake_brevo):
-    response = await client.get(URL, params={"email": CUSTOMER})
+    response = await client.post(URL, json={"email": CUSTOMER})
     assert response.status_code in (401, 403)
     assert fake_brevo.calls == []
 
 
 async def test_customer_cannot_look_up(client, customer_user, fake_brevo):
-    response = await client.get(URL, params={"email": CUSTOMER}, headers=customer_user["headers"])
+    response = await client.post(URL, json={"email": CUSTOMER}, headers=customer_user["headers"])
     assert response.status_code == 403
     assert fake_brevo.calls == []
 
 
 async def test_vendor_cannot_look_up(client, vendor_user, fake_brevo):
-    response = await client.get(URL, params={"email": CUSTOMER}, headers=vendor_user["headers"])
+    response = await client.post(URL, json={"email": CUSTOMER}, headers=vendor_user["headers"])
     assert response.status_code == 403
     assert fake_brevo.calls == []
 
@@ -226,13 +226,14 @@ async def test_vendor_cannot_look_up(client, vendor_user, fake_brevo):
     "params",
     [
         {},
+        {"email": CUSTOMER, "days": "lots"},
         {"email": "not-an-email"},
         {"email": CUSTOMER, "days": 0},
         {"email": CUSTOMER, "days": 31},
     ],
 )
 async def test_rejects_bad_input(client, admin_user, fake_brevo, params):
-    response = await client.get(URL, params=params, headers=admin_user["headers"])
+    response = await client.post(URL, json=params, headers=admin_user["headers"])
     assert response.status_code == 422
     assert fake_brevo.calls == []
 
@@ -245,8 +246,8 @@ async def test_admin_sees_summarised_messages(client, admin_user, fake_brevo):
         _event("hardBounces", message_id="<confirm>", date="2026-12-14T18:58:47.000+01:00", reason="550 5.1.1 user unknown"),
     ]
 
-    response = await client.get(
-        URL, params={"email": "  Shopper@Example.com", "days": 14}, headers=admin_user["headers"]
+    response = await client.post(
+        URL, json={"email": "  Shopper@Example.com", "days": 14}, headers=admin_user["headers"]
     )
 
     assert response.status_code == 200, response.text
@@ -262,7 +263,7 @@ async def test_admin_sees_summarised_messages(client, admin_user, fake_brevo):
 
 
 async def test_admin_lookup_defaults_to_30_days(client, admin_user, fake_brevo):
-    response = await client.get(URL, params={"email": CUSTOMER}, headers=admin_user["headers"])
+    response = await client.post(URL, json={"email": CUSTOMER}, headers=admin_user["headers"])
     assert response.status_code == 200
     assert response.json()["messages"] == []
     assert fake_brevo.calls[0]["days"] == 30
@@ -271,21 +272,21 @@ async def test_admin_lookup_defaults_to_30_days(client, admin_user, fake_brevo):
 async def test_truncated_flag_when_limit_reached(client, admin_user, fake_brevo, monkeypatch):
     monkeypatch.setattr(email_delivery_lookup, "MAX_EVENTS", 2)
     fake_brevo.state["events"] = [_event("requests", message_id=f"<m{i}>") for i in range(2)]
-    response = await client.get(URL, params={"email": CUSTOMER}, headers=admin_user["headers"])
+    response = await client.post(URL, json={"email": CUSTOMER}, headers=admin_user["headers"])
     assert response.status_code == 200
     assert response.json()["truncated"] is True
 
 
 async def test_unconfigured_provider_returns_503(client, admin_user, fake_brevo):
     fake_brevo.state["error"] = EmailProviderUnavailable("no key")
-    response = await client.get(URL, params={"email": CUSTOMER}, headers=admin_user["headers"])
+    response = await client.post(URL, json={"email": CUSTOMER}, headers=admin_user["headers"])
     assert response.status_code == 503
     assert "isn't set up" in response.json()["detail"]
 
 
 async def test_real_service_without_key_returns_503(client, admin_user, monkeypatch):
     monkeypatch.setattr(settings, "BREVO_API_KEY", "")
-    response = await client.get(URL, params={"email": CUSTOMER}, headers=admin_user["headers"])
+    response = await client.post(URL, json={"email": CUSTOMER}, headers=admin_user["headers"])
     assert response.status_code == 503
 
 
@@ -295,7 +296,7 @@ async def test_real_service_without_key_returns_503(client, admin_user, monkeypa
 )
 async def test_provider_errors_return_502(client, admin_user, fake_brevo, status_code, phrase):
     fake_brevo.state["error"] = EmailProviderError(status_code)
-    response = await client.get(URL, params={"email": CUSTOMER}, headers=admin_user["headers"])
+    response = await client.post(URL, json={"email": CUSTOMER}, headers=admin_user["headers"])
     assert response.status_code == 502
     assert phrase in response.json()["detail"]
 
@@ -315,9 +316,10 @@ def test_mask_email():
 async def test_lookup_log_masks_customer_address(client, admin_user, fake_brevo, caplog):
     import logging
     with caplog.at_level(logging.INFO):
-        response = await client.get(URL, params={"email": CUSTOMER}, headers=admin_user["headers"])
+        response = await client.post(URL, json={"email": CUSTOMER}, headers=admin_user["headers"])
     assert response.status_code == 200
     assert CUSTOMER not in caplog.text
+    assert "shopper%40example.com" not in caplog.text
     assert "s***@example.com" in caplog.text
 
 
@@ -331,3 +333,10 @@ def test_events_client_never_retries_and_follows_sending_host(monkeypatch):
     assert service._events_api() is api  # built once
     # The sending client keeps its default retry behaviour.
     assert "retries" not in service.api_instance.api_client.rest_client.pool_manager.connection_pool_kw
+
+
+async def test_get_is_not_allowed(client, admin_user, fake_brevo):
+    """The address must travel in the body, never in the URL."""
+    response = await client.get(URL, params={"email": CUSTOMER}, headers=admin_user["headers"])
+    assert response.status_code == 405
+    assert fake_brevo.calls == []

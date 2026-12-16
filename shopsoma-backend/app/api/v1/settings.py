@@ -8,12 +8,12 @@ import tempfile
 import time
 from typing import List
 
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, Field
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
 import anyio
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select, text
 from sqlalchemy import update as sqlalchemy_update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -824,13 +824,20 @@ async def update_admin_checkout_hold_settings(
     return saved
 
 
-@router.get("/admin/email-delivery", response_model=EmailDeliveryLookupResponse)
-async def get_admin_email_delivery(
-    email: EmailStr = Query(..., description="Recipient address to look up"),
-    days: int = Query(DEFAULT_LOOKUP_DAYS, ge=1, le=MAX_LOOKUP_DAYS),
+class EmailDeliveryLookupRequest(BaseModel):
+    email: EmailStr
+    days: int = Field(DEFAULT_LOOKUP_DAYS, ge=1, le=MAX_LOOKUP_DAYS)
+
+
+# POST (not GET) so the customer's address stays out of URLs and request logs.
+@router.post("/admin/email-delivery", response_model=EmailDeliveryLookupResponse)
+async def lookup_admin_email_delivery(
+    payload: EmailDeliveryLookupRequest,
     current_user: User = Depends(require_admin),
 ) -> EmailDeliveryLookupResponse:
     """Live, read-only lookup of an address in the email provider's delivery log (admin only)."""
+    email = payload.email
+    days = payload.days
     logger.info(
         "[Settings] Admin %s looked up email delivery for %s (last %s days)",
         current_user.email,

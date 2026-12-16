@@ -363,4 +363,4 @@ export interface EmailDeliveryLookup {
 }
 
 export const lookupEmailDelivery = async (email: string, days: number): Promise<EmailDeliveryLookup> =>
-  (await api.get<EmailDeliveryLookup>('/settings/admin/email-delivery', { params: { email, days }, timeout: 30000 })).data;
+  (await api.post<EmailDeliveryLookup>('/settings/admin/email-delivery', { email, days }, { timeout: 30000 })).data;
