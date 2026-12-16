@@ -8,7 +8,7 @@ import tempfile
 import time
 from typing import List
 
-from pydantic import BaseModel
+from pydantic import BaseModel, EmailStr, Field
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
@@ -51,6 +51,9 @@ from app.services.commission import COMMISSION_SETTING_KEY, DEFAULT_COMMISSION_R
 from app.services.commerce_features import get_commerce_features
 from app.schemas.app_setting import CheckoutHoldSettings, CheckoutHoldSettingsUpdate
 from app.services.checkout.hold_settings import get_checkout_hold_settings, save_checkout_hold_settings
+from app.schemas.email_delivery import EmailDeliveryLookupResponse
+from app.services.email_delivery_lookup import MAX_LOOKUP_DAYS, DEFAULT_LOOKUP_DAYS, lookup_email_delivery, mask_email
+from app.services.email_service import EmailProviderError, EmailProviderUnavailable
 
 from app.services.shipping.provider_settings import (
     _dhl_env_ready,
@@ -819,3 +822,40 @@ async def update_admin_checkout_hold_settings(
         saved.release_on_payment_close,
     )
     return saved
+
+
+class EmailDeliveryLookupRequest(BaseModel):
+    email: EmailStr
+    days: int = Field(DEFAULT_LOOKUP_DAYS, ge=1, le=MAX_LOOKUP_DAYS)
+
+
+# POST (not GET) so the customer's address stays out of URLs and request logs.
+@router.post("/admin/email-delivery", response_model=EmailDeliveryLookupResponse)
+async def lookup_admin_email_delivery(
+    payload: EmailDeliveryLookupRequest,
+    current_user: User = Depends(require_admin),
+) -> EmailDeliveryLookupResponse:
+    """Live, read-only lookup of an address in the email provider's delivery log (admin only)."""
+    email = payload.email
+    days = payload.days
+    logger.info(
+        "[Settings] Admin %s looked up email delivery for %s (last %s days)",
+        current_user.email,
+        mask_email(str(email)),
+        days,
+    )
+    try:
+        return await lookup_email_delivery(str(email), days)
+    except EmailProviderUnavailable:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The email provider isn't set up on this server, so delivery records can't be checked here.",
+        )
+    except EmailProviderError as exc:
+        detail = "Couldn't read delivery records from the email provider. Please try again in a few minutes."
+        if exc.status_code in (401, 403):
+            detail = (
+                "The email provider refused the lookup. Its API key may not allow reading logs "
+                "from this server, so please check the key's permissions in Brevo."
+            )
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=detail)

@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import AdminSettings from './AdminSettings';
 
 const mocks = vi.hoisted(() => ({
@@ -94,6 +94,24 @@ it('switches between focused settings workspaces', async () => {
   fireEvent.click(rates);
   expect(await screen.findByRole('heading', { name: 'Manual shipping rates' })).toBeInTheDocument();
   expect(rates).toHaveAttribute('aria-current', 'page');
+});
+
+afterEach(() => {
+  if (window.location.hash) window.history.replaceState(null, '', window.location.pathname);
+});
+
+it('opens the email delivery lookup from its category and from the #email-delivery hash', async () => {
+  const first = render(<AdminSettings />);
+  const emailDelivery = await screen.findByRole('button', { name: /Email delivery/ });
+  fireEvent.click(emailDelivery);
+  expect(await screen.findByRole('heading', { name: 'Email delivery' })).toBeInTheDocument();
+  expect(emailDelivery).toHaveAttribute('aria-current', 'page');
+  expect(window.location.hash).toBe('#email-delivery');
+  first.unmount();
+
+  render(<AdminSettings />);
+  expect(await screen.findByRole('heading', { name: 'Email delivery' })).toBeInTheDocument();
+  expect(screen.getByLabelText('Customer email')).toBeInTheDocument();
 });
 
 it('clears manual-rate dirtiness after confirming a category switch', async () => {
