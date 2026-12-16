@@ -375,7 +375,7 @@ class EmailService:
                 limit=limit,
                 sort="desc",
                 _preload_content=False,
-                _request_timeout=20,
+                _request_timeout=(5, 20),
             )
             raw = response.data
             if isinstance(raw, bytes):

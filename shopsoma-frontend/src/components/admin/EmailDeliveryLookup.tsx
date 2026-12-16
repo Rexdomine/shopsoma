@@ -10,10 +10,12 @@ import {
 const DAY_OPTIONS = [7, 14, 30] as const;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-type ApiError = { response?: { status?: number; data?: { detail?: unknown } } };
+type ApiError = { code?: string; response?: { status?: number; data?: { detail?: unknown } } };
 
 function errorMessage(err: unknown): string {
-  const response = (err as ApiError | undefined)?.response;
+  const apiError = err as ApiError | undefined;
+  if (apiError?.code === 'ECONNABORTED') return 'The email provider took too long to answer. Please try again in a minute.';
+  const response = apiError?.response;
   const detail = response?.data?.detail;
   if (typeof detail === 'string' && detail.trim()) return detail;
   if (response?.status === 422) return 'Please enter a valid email address.';
@@ -25,6 +27,14 @@ function formatTime(value: string | null): string {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return 'Time not recorded';
   return date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+}
+
+function summaryText(lookup: EmailDeliveryLookupResult): string {
+  const count = lookup.messages.length;
+  if (count === 0) {
+    return `No emails to ${lookup.email} in the last ${lookup.days} days. Check the spelling, or whether the customer used another address.`;
+  }
+  return `${count} ${count === 1 ? 'email' : 'emails'} to ${lookup.email} in the last ${lookup.days} days, newest first.`;
 }
 
 const STATUS_STYLES: Record<EmailDeliveryStatus, string> = {
@@ -47,6 +57,7 @@ export default function EmailDeliveryLookup() {
   const [loading, setLoading] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [result, setResult] = useState<EmailDeliveryLookupResult | null>(null);
+  const [announcement, setAnnouncement] = useState('');
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -59,10 +70,14 @@ export default function EmailDeliveryLookup() {
     setLoading(true);
     setErrorText(null);
     setResult(null);
+    setAnnouncement('Checking delivery records…');
     try {
-      setResult(await lookupEmailDelivery(trimmed, days));
+      const lookup = await lookupEmailDelivery(trimmed, days);
+      setResult(lookup);
+      setAnnouncement(summaryText(lookup));
     } catch (err) {
       setErrorText(errorMessage(err));
+      setAnnouncement(''); // the alert below announces the error itself
     } finally {
       setLoading(false);
     }
@@ -114,6 +129,8 @@ export default function EmailDeliveryLookup() {
         </button>
       </form>
 
+      <p className="sr-only" role="status" aria-live="polite">{announcement}</p>
+
       {errorText && (
         <div role="alert" className="mt-5 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-800">
           {errorText}
@@ -121,16 +138,14 @@ export default function EmailDeliveryLookup() {
       )}
 
       {result && (
-        <div className="mt-6 space-y-4" aria-live="polite">
+        <div className="mt-6 space-y-4">
           <p className="text-sm text-slate-600">
-            {result.messages.length === 0
-              ? `No emails to ${result.email} in the last ${result.days} days. Check the spelling, or whether the customer used another address.`
-              : `${result.messages.length} ${result.messages.length === 1 ? 'email' : 'emails'} to ${result.email} in the last ${result.days} days, newest first.`}
+            {summaryText(result)}
             <span className="block text-xs text-slate-500">Checked {formatTime(result.checked_at)}</span>
           </p>
           {result.truncated && (
             <p className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
-              The provider returned its maximum number of records, so older emails may be missing. Try a shorter period.
+              The provider returned its maximum number of records, so only the most recent ones are shown and older emails may be missing.
             </p>
           )}
           <ul className="space-y-3">

@@ -65,7 +65,8 @@ describe('EmailDeliveryLookup', () => {
     expect(screen.getByText('Bounced')).toBeInTheDocument();
     expect(screen.getByText('Delivered')).toBeInTheDocument();
     expect(screen.getByText(/550 mailbox unavailable/)).toBeInTheDocument();
-    expect(screen.getByText(/2 emails to shopper@example.com in the last 14 days/)).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent(/2 emails to shopper@example.com in the last 14 days/);
+    expect(screen.getAllByText(/2 emails to shopper@example.com/)).toHaveLength(2);
     expect(screen.getAllByText(/Delivered to the inbox provider/).length).toBeGreaterThan(0);
   });
 
@@ -82,7 +83,7 @@ describe('EmailDeliveryLookup', () => {
     render(<EmailDeliveryLookup />);
     search('nobody@example.com');
 
-    expect(await screen.findByText(/No emails to nobody@example.com in the last 30 days/)).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(/No emails to nobody@example.com in the last 30 days/));
     expect(mocks.lookupEmailDelivery).toHaveBeenCalledWith('nobody@example.com', 30);
   });
 
@@ -103,7 +104,17 @@ describe('EmailDeliveryLookup', () => {
     search('shopper@example.com');
 
     expect(await screen.findByRole('alert')).toHaveTextContent("The email provider isn't set up on this server.");
+    expect(screen.getByRole('status')).toHaveTextContent('');
     await waitFor(() => expect(screen.getByRole('button', { name: /check delivery/i })).toBeEnabled());
+  });
+
+  it('explains a timeout in plain words', async () => {
+    mocks.lookupEmailDelivery.mockRejectedValueOnce({ code: 'ECONNABORTED' });
+
+    render(<EmailDeliveryLookup />);
+    search('shopper@example.com');
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('took too long');
   });
 
   it('warns when the provider returned its maximum number of records', async () => {
@@ -120,6 +131,6 @@ describe('EmailDeliveryLookup', () => {
     search('busy@example.com');
 
     expect(await screen.findByText(/older emails may be missing/)).toBeInTheDocument();
-    expect(screen.getByText(/1 email to busy@example.com/)).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent(/1 email to busy@example.com/);
   });
 });

@@ -96,6 +96,21 @@ it('switches between focused settings workspaces', async () => {
   expect(rates).toHaveAttribute('aria-current', 'page');
 });
 
+it('opens the email delivery lookup from its category and from the #email-delivery hash', async () => {
+  const first = render(<AdminSettings />);
+  const emailDelivery = await screen.findByRole('button', { name: /Email delivery/ });
+  fireEvent.click(emailDelivery);
+  expect(await screen.findByRole('heading', { name: 'Email delivery' })).toBeInTheDocument();
+  expect(emailDelivery).toHaveAttribute('aria-current', 'page');
+  expect(window.location.hash).toBe('#email-delivery');
+  first.unmount();
+
+  render(<AdminSettings />);
+  expect(await screen.findByRole('heading', { name: 'Email delivery' })).toBeInTheDocument();
+  expect(screen.getByLabelText('Customer email')).toBeInTheDocument();
+  window.history.replaceState(null, '', window.location.pathname);
+});
+
 it('clears manual-rate dirtiness after confirming a category switch', async () => {
   render(<AdminSettings />);
   fireEvent.click(await screen.findByRole('button', { name: /Manual rates/ }));

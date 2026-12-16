@@ -69,7 +69,9 @@ def test_hard_bounce_beats_everything_and_keeps_reason():
         (["requests", "deferred"], "deferred"),
         (["requests", "deferred", "softBounces"], "soft_bounced"),
         (["requests", "deferred", "delivered"], "delivered"),
-        (["requests", "delivered", "loadedByProxy"], "opened"),
+        (["requests", "delivered", "loadedByProxy"], "delivered"),
+        (["requests", "loadedByProxy"], "delivered"),
+        (["requests", "somethingNewFromBrevo"], "unknown"),
         (["requests", "delivered", "opened", "clicks"], "opened"),
         (["requests", "delivered", "spam"], "spam"),
         (["requests", "blocked"], "blocked"),
@@ -149,6 +151,7 @@ def test_fetch_reads_raw_json_including_unknown_event_names(monkeypatch):
     assert call["days"] == 30
     assert call["limit"] == 1000
     assert call["_preload_content"] is False
+    assert call["_request_timeout"] == (5, 20)
 
 
 def test_fetch_with_no_events_returns_empty(monkeypatch):
@@ -239,7 +242,7 @@ async def test_admin_sees_summarised_messages(client, admin_user, fake_brevo):
         _event("delivered", message_id="<receipt>", subject="Payment Receipt · SHP-1", date="2026-12-14T18:58:45.000+01:00"),
         _event("requests", message_id="<receipt>", subject="Payment Receipt · SHP-1"),
         _event("requests", message_id="<confirm>", date="2026-12-14T18:58:44.900+01:00"),
-        _event("hardBounces", message_id="<confirm>", date="2026-12-14T18:58:47.000+01:00", reason="mailbox full"),
+        _event("hardBounces", message_id="<confirm>", date="2026-12-14T18:58:47.000+01:00", reason="550 5.1.1 user unknown"),
     ]
 
     response = await client.get(
@@ -254,7 +257,7 @@ async def test_admin_sees_summarised_messages(client, admin_user, fake_brevo):
     assert body["truncated"] is False
     assert fake_brevo.calls == [{"email": CUSTOMER, "days": 14, "limit": MAX_EVENTS}]
     statuses = {m["message_id"]: (m["status"], m["reason"]) for m in body["messages"]}
-    assert statuses == {"<receipt>": ("delivered", None), "<confirm>": ("hard_bounced", "mailbox full")}
+    assert statuses == {"<receipt>": ("delivered", None), "<confirm>": ("hard_bounced", "550 5.1.1 user unknown")}
     assert body["messages"][0]["message_id"] == "<confirm>"  # newest first
 
 
@@ -295,3 +298,24 @@ async def test_provider_errors_return_502(client, admin_user, fake_brevo, status
     response = await client.get(URL, params={"email": CUSTOMER}, headers=admin_user["headers"])
     assert response.status_code == 502
     assert phrase in response.json()["detail"]
+
+
+def test_proxy_load_is_labelled_as_not_proof_of_reading():
+    message = summarise_events([_event("requests"), _event("loadedByProxy")])[0]
+    assert message.status_label == "Delivered"
+    assert "not proof" in message.events[-1].label
+
+
+def test_mask_email():
+    from app.services.email_delivery_lookup import mask_email
+    assert mask_email("shopper@example.com") == "s***@example.com"
+    assert mask_email("nope") == "***"
+
+
+async def test_lookup_log_masks_customer_address(client, admin_user, fake_brevo, caplog):
+    import logging
+    with caplog.at_level(logging.INFO):
+        response = await client.get(URL, params={"email": CUSTOMER}, headers=admin_user["headers"])
+    assert response.status_code == 200
+    assert CUSTOMER not in caplog.text
+    assert "s***@example.com" in caplog.text

@@ -19,11 +19,12 @@ from app.schemas.email_delivery import (
     EmailDeliveryLookupResponse,
     EmailDeliveryMessage,
 )
+from app.services import email_service as email_service_module
 from app.services.email_service import EmailService
 
 logger = logging.getLogger(__name__)
 
-# Brevo keeps transactional logs for a limited time and caps a report at one month.
+# Brevo keeps transactional logs for about 30 days, so a longer window adds nothing.
 MAX_LOOKUP_DAYS = 30
 DEFAULT_LOOKUP_DAYS = 30
 # Brevo's per-request maximum is 5000; one customer never gets close to this.
@@ -33,8 +34,7 @@ EVENT_LABELS: Dict[str, str] = {
     "requests": "Sent to the email provider",
     "delivered": "Delivered to the inbox provider",
     "opened": "Opened",
-    "uniqueOpened": "Opened",
-    "loadedByProxy": "Opened (loaded by a mail privacy proxy)",
+    "loadedByProxy": "Images loaded by a mail privacy proxy (not proof it was read)",
     "clicks": "Link clicked",
     "deferred": "Delivery delayed, provider retrying",
     "softBounces": "Soft bounce (temporary failure)",
@@ -59,8 +59,8 @@ STATUS_INFO: List[Tuple[str, str, str]] = [
     ("delivered", "Delivered", "The recipient's mail server accepted the email. If they can't see it, it may be in spam, junk or another folder."),
     ("soft_bounced", "Not delivered (temporary)", "The recipient's mail server refused it for now, for example a full mailbox, and retries ran out."),
     ("deferred", "Delayed", "The recipient's mail server asked to try later. The email provider keeps retrying for a while."),
+    ("unknown", "Unknown", "The email provider reported an event this page doesn't recognise. See the timeline below."),
     ("sent", "Sent, no delivery report yet", "Our site handed the email to the provider, but no delivery report has come back yet."),
-    ("unknown", "Unknown", "The email provider reported events this page doesn't recognise."),
 ]
 _STATUS_RANK = {status: rank for rank, (status, _, _) in enumerate(STATUS_INFO)}
 _STATUS_TEXT = {status: (label, detail) for status, label, detail in STATUS_INFO}
@@ -73,8 +73,9 @@ EVENT_TO_STATUS: Dict[str, str] = {
     "error": "error",
     "spam": "spam",
     "opened": "opened",
-    "uniqueOpened": "opened",
-    "loadedByProxy": "opened",
+    # Apple Mail Privacy Protection and similar proxies fetch images on their own,
+    # so this proves delivery, not that a person opened the email.
+    "loadedByProxy": "delivered",
     "clicks": "opened",
     "delivered": "delivered",
     "softBounces": "soft_bounced",
@@ -96,6 +97,7 @@ def _parse_event_time(value: Any) -> Optional[datetime]:
         parsed = datetime.fromisoformat(text)
     except ValueError:
         return None
+    # Brevo sends an offset (e.g. +01:00); treat a bare timestamp as UTC just in case.
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed
@@ -189,7 +191,7 @@ async def lookup_email_delivery(
     """
     normalized = email.strip().lower()
     days = max(1, min(int(days), MAX_LOOKUP_DAYS))
-    service = email_service or EmailService()
+    service = email_service or email_service_module.email_service
     raw_events = await anyio.to_thread.run_sync(
         service.fetch_email_events, normalized, days, MAX_EVENTS
     )
@@ -202,3 +204,11 @@ async def lookup_email_delivery(
         total_events=len(raw_events),
         truncated=len(raw_events) >= MAX_EVENTS,
     )
+
+
+def mask_email(address: str) -> str:
+    """Shorten an address for logs: shopper@example.com -> s***@example.com."""
+    local, sep, domain = (address or "").partition("@")
+    if not sep:
+        return "***"
+    return f"{local[:1]}***@{domain}"

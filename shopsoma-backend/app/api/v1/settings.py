@@ -52,7 +52,7 @@ from app.services.commerce_features import get_commerce_features
 from app.schemas.app_setting import CheckoutHoldSettings, CheckoutHoldSettingsUpdate
 from app.services.checkout.hold_settings import get_checkout_hold_settings, save_checkout_hold_settings
 from app.schemas.email_delivery import EmailDeliveryLookupResponse
-from app.services.email_delivery_lookup import MAX_LOOKUP_DAYS, DEFAULT_LOOKUP_DAYS, lookup_email_delivery
+from app.services.email_delivery_lookup import MAX_LOOKUP_DAYS, DEFAULT_LOOKUP_DAYS, lookup_email_delivery, mask_email
 from app.services.email_service import EmailProviderError, EmailProviderUnavailable
 
 from app.services.shipping.provider_settings import (
@@ -834,7 +834,7 @@ async def get_admin_email_delivery(
     logger.info(
         "[Settings] Admin %s looked up email delivery for %s (last %s days)",
         current_user.email,
-        email,
+        mask_email(str(email)),
         days,
     )
     try:
