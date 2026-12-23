@@ -1,12 +1,144 @@
 from pathlib import Path
+from types import SimpleNamespace
 
 from httpx import ASGITransport, AsyncClient
 import pytest
 from fastapi import FastAPI
 
 from app.core.config import Settings
+from app.core.config import settings
+from app.core.database import get_db
+from app.api.dependencies import get_current_active_user
 from app.main import app as main_app
 from app.middleware.rate_limit import RateLimitMiddleware
+from app.models.user import UserRole
+
+SEED_MUTATIONS = (
+    ("POST", "/api/v1/seed/test-vendor"),
+    ("POST", "/api/v1/seed/test-product"),
+    ("POST", "/api/v1/seed/initialize"),
+    ("DELETE", "/api/v1/seed/reset"),
+    ("POST", "/api/v1/seed/update-categories"),
+    ("POST", "/api/v1/admin/seed-database"),
+)
+
+
+@pytest.fixture
+def seed_db_spy(monkeypatch):
+    calls = []
+
+    async def override_db():
+        calls.append("db_dependency")
+        yield SimpleNamespace()
+
+    monkeypatch.setitem(main_app.dependency_overrides, get_db, override_db)
+    return calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "environment,enabled",
+    [
+        ("production", False),
+        ("production", True),
+        (" PRODUCTION ", True),
+        ("staging", False),
+        ("development", False),
+        ("unknown", True),
+    ],
+)
+async def test_http_seed_mutations_fail_closed(
+    environment, enabled, monkeypatch, seed_db_spy
+):
+    monkeypatch.setattr(settings, "ENVIRONMENT", environment)
+    monkeypatch.setattr(settings, "ENABLE_HTTP_SEED_ENDPOINTS", enabled)
+
+    async with AsyncClient(
+        transport=ASGITransport(app=main_app), base_url="http://test"
+    ) as client:
+        for method, path in SEED_MUTATIONS:
+            assert (await client.request(method, path)).status_code == 404
+
+    assert seed_db_spy == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", [None, UserRole.CUSTOMER, UserRole.VENDOR])
+async def test_enabled_staging_seed_mutations_require_admin(
+    role, monkeypatch, seed_db_spy
+):
+    monkeypatch.setattr(settings, "ENVIRONMENT", "staging")
+    monkeypatch.setattr(settings, "ENABLE_HTTP_SEED_ENDPOINTS", True)
+    if role is not None:
+
+        async def active_user():
+            return SimpleNamespace(role=role, is_active=True)
+
+        monkeypatch.setitem(
+            main_app.dependency_overrides, get_current_active_user, active_user
+        )
+
+    async with AsyncClient(
+        transport=ASGITransport(app=main_app), base_url="http://test"
+    ) as client:
+        for method, path in SEED_MUTATIONS:
+            assert (await client.request(method, path)).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_seed_get_requests_never_create_records(monkeypatch, seed_db_spy):
+    monkeypatch.setattr(settings, "ENVIRONMENT", "development")
+    monkeypatch.setattr(settings, "ENABLE_HTTP_SEED_ENDPOINTS", True)
+
+    async with AsyncClient(
+        transport=ASGITransport(app=main_app), base_url="http://test"
+    ) as client:
+        for path in ("/api/v1/seed/test-vendor", "/api/v1/seed/test-product"):
+            assert (await client.get(path)).status_code == 405
+
+    assert seed_db_spy == []
+
+
+@pytest.mark.asyncio
+async def test_explicitly_enabled_staging_admin_can_reach_seed_handler(monkeypatch):
+    monkeypatch.setattr(settings, "ENVIRONMENT", "staging")
+    monkeypatch.setattr(settings, "ENABLE_HTTP_SEED_ENDPOINTS", True)
+    queries = []
+
+    class SeedDB:
+        async def execute(self, query):
+            queries.append(query)
+            return SimpleNamespace(scalar_one_or_none=lambda: None)
+
+    async def override_db():
+        yield SeedDB()
+
+    async def active_admin():
+        return SimpleNamespace(role=UserRole.ADMIN, is_active=True)
+
+    monkeypatch.setitem(main_app.dependency_overrides, get_db, override_db)
+    monkeypatch.setitem(
+        main_app.dependency_overrides, get_current_active_user, active_admin
+    )
+
+    async with AsyncClient(
+        transport=ASGITransport(app=main_app), base_url="http://test"
+    ) as client:
+        response = await client.post("/api/v1/seed/test-product")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "error"
+    assert len(queries) == 1
+
+
+@pytest.mark.asyncio
+async def test_database_status_requires_admin(seed_db_spy):
+    async with AsyncClient(
+        transport=ASGITransport(app=main_app), base_url="http://test"
+    ) as client:
+        response = await client.get("/api/v1/admin/database-status")
+
+    assert response.status_code == 403
 
 
 @pytest.mark.asyncio

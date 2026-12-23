@@ -5,6 +5,7 @@
 set -e
 
 STAGING_API="https://shopsoma-staging-api.onrender.com/api/v1"
+: "${SHOPSOMA_STAGING_ADMIN_TOKEN:?Set a staging administrator access token}"
 
 echo "=========================================="
 echo "Setup Staging with Categories"
@@ -13,8 +14,8 @@ echo ""
 
 # Step 1: Reset and reseed
 echo "Step 1: Resetting and reseeding..."
-curl -s "${STAGING_API}/seed/reset" -X DELETE > /dev/null
-curl -s "${STAGING_API}/seed/initialize" -X POST > /dev/null
+curl -fsS -H "Authorization: Bearer ${SHOPSOMA_STAGING_ADMIN_TOKEN}" "${STAGING_API}/seed/reset" -X DELETE > /dev/null
+curl -fsS -H "Authorization: Bearer ${SHOPSOMA_STAGING_ADMIN_TOKEN}" "${STAGING_API}/seed/initialize" -X POST > /dev/null
 echo "✓ Database reset and seeded"
 echo ""
 
@@ -23,7 +24,7 @@ sleep 2
 
 # Step 2: Update categories
 echo "Step 2: Updating product categories..."
-RESULT=$(curl -s "${STAGING_API}/seed/update-categories" -X POST)
+RESULT=$(curl -fsS -H "Authorization: Bearer ${SHOPSOMA_STAGING_ADMIN_TOKEN}" "${STAGING_API}/seed/update-categories" -X POST)
 echo "$RESULT" | python3 -m json.tool 2>/dev/null || echo "$RESULT"
 echo ""
 
