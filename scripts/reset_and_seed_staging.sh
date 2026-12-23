@@ -5,6 +5,7 @@
 set -e
 
 STAGING_API="https://shopsoma-staging-api.onrender.com/api/v1"
+: "${SHOPSOMA_STAGING_ADMIN_TOKEN:?Set a staging administrator access token}"
 
 echo "=========================================="
 echo "Reset & Reseed Staging Database"
@@ -25,7 +26,7 @@ echo ""
 # Step 2: Reset database
 echo "Step 2: Resetting staging database..."
 echo "This will delete all existing products..."
-RESET_RESPONSE=$(curl -s -w "\n%{http_code}" "${STAGING_API}/seed/reset" -X DELETE)
+RESET_RESPONSE=$(curl -s -H "Authorization: Bearer ${SHOPSOMA_STAGING_ADMIN_TOKEN}" -w "\n%{http_code}" "${STAGING_API}/seed/reset" -X DELETE)
 RESET_CODE=$(echo "$RESET_RESPONSE" | tail -n1)
 RESET_BODY=$(echo "$RESET_RESPONSE" | sed '$d')
 
@@ -35,14 +36,14 @@ if [ "$RESET_CODE" = "200" ]; then
 else
     echo "⚠ Reset returned HTTP $RESET_CODE"
     echo "$RESET_BODY"
-    echo "Continuing anyway..."
+    exit 1
 fi
 echo ""
 
 # Step 3: Seed database
 echo "Step 3: Seeding staging database..."
 echo "Creating demo products with variants..."
-SEED_RESPONSE=$(curl -s -w "\n%{http_code}" "${STAGING_API}/seed/initialize" -X POST)
+SEED_RESPONSE=$(curl -s -H "Authorization: Bearer ${SHOPSOMA_STAGING_ADMIN_TOKEN}" -w "\n%{http_code}" "${STAGING_API}/seed/initialize" -X POST)
 SEED_CODE=$(echo "$SEED_RESPONSE" | tail -n1)
 SEED_BODY=$(echo "$SEED_RESPONSE" | sed '$d')
 

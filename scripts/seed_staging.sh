@@ -5,6 +5,7 @@
 set -e
 
 STAGING_API="https://shopsoma-staging-api.onrender.com/api/v1"
+: "${SHOPSOMA_STAGING_ADMIN_TOKEN:?Set a staging administrator access token}"
 
 echo "=========================================="
 echo "Seeding Staging Database"
@@ -26,7 +27,7 @@ echo "This will create demo products in the staging database."
 echo ""
 
 # Call the seed endpoint (if it exists)
-RESPONSE=$(curl -s -w "\n%{http_code}" "${STAGING_API}/seed/products" -X POST)
+RESPONSE=$(curl -s -H "Authorization: Bearer ${SHOPSOMA_STAGING_ADMIN_TOKEN}" -w "\n%{http_code}" "${STAGING_API}/seed/initialize" -X POST)
 HTTP_CODE=$(echo "$RESPONSE" | tail -n1)
 BODY=$(echo "$RESPONSE" | sed '$d')
 
@@ -40,6 +41,7 @@ elif [ "$HTTP_CODE" = "404" ]; then
     echo "Alternative: Run seed script directly on staging:"
     echo "1. SSH into staging server"
     echo "2. Run: python shopsoma-backend/seed_products.py"
+    exit 1
 else
     echo "✗ Seed failed with HTTP $HTTP_CODE"
     echo "$BODY"

@@ -21,7 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from app.core.database import get_db
 from app.core.config import settings
-from app.api.dependencies import get_current_admin
+from app.api.dependencies import get_current_admin, require_http_seed_enabled
 from app.models.audit_log import AuditLog
 from app.models.product import (
     ModerationStatus,
@@ -392,7 +392,10 @@ def _should_use_product_currency_for_legacy_admin_item(item, display_currency: s
     )
 
 
-@router.post("/seed-database")
+@router.post(
+    "/seed-database",
+    dependencies=[Depends(require_http_seed_enabled), Depends(get_current_admin)],
+)
 async def seed_database(db: AsyncSession = Depends(get_db)):
     """
     Initialize the database with demo products and data
@@ -472,7 +475,7 @@ async def seed_database(db: AsyncSession = Depends(get_db)):
         raise HTTPException(status_code=500, detail=f"Seeding failed: {str(e)}")
 
 
-@router.get("/database-status")
+@router.get("/database-status", dependencies=[Depends(get_current_admin)])
 async def database_status(db: AsyncSession = Depends(get_db)):
     """
     Check the current state of the database
