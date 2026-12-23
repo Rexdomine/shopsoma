@@ -10,7 +10,7 @@ from uuid import UUID
 
 from app.core.database import get_db
 from app.core.config import settings
-from app.core.security import decode_token
+from app.core.security import decode_access_token
 from app.models.user import User, UserRole
 from app.models.vendor import Vendor
 from app.schemas.auth import TokenData
@@ -42,7 +42,7 @@ async def get_current_user_from_token(
         headers={"WWW-Authenticate": "Bearer"},
     )
 
-    payload = decode_token(token)
+    payload = decode_access_token(token)
 
     if payload is None:
         raise credentials_exception
@@ -104,7 +104,7 @@ async def get_current_user(
         )
 
     token = credentials.credentials
-    payload = decode_token(token)
+    payload = decode_access_token(token)
 
     if payload is None:
         raise credentials_exception
@@ -228,7 +228,7 @@ async def get_optional_user(
 
     try:
         token = credentials.credentials
-        payload = decode_token(token)
+        payload = decode_access_token(token)
 
         if payload is None:
             return None
