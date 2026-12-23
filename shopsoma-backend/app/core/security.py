@@ -111,6 +111,20 @@ def decode_token(token: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+def decode_access_token(token: str) -> Optional[Dict[str, Any]]:
+    """
+    Decode a token presented as a login credential
+
+    Refresh, emailed-link and vendor-activation tokens share the signing key but
+    must never sign anyone in. Access tokens issued before this check carry no
+    marker, so special-purpose tokens are rejected rather than requiring one.
+    """
+    payload = decode_token(token)
+    if payload is None or payload.get("type") is not None or payload.get("purpose") is not None:
+        return None
+    return payload
+
+
 def create_magic_link_token(email: str) -> str:
     """
     Create a magic link token for passwordless authentication
