@@ -7,16 +7,21 @@ from sqlalchemy import select, text
 import uuid
 
 from app.core.database import get_db
+from app.api.dependencies import get_current_admin, require_http_seed_enabled
 from app.models.product import Product, ProductVariant, ProductImage, ModerationStatus
 from app.models.user import User, UserRole
 from app.models.vendor import Vendor, KYCStatus
 from app.core.security import get_password_hash
 from app.services.commission import DEFAULT_COMMISSION_RATE
 
-router = APIRouter(prefix="/seed", tags=["seed"])
+router = APIRouter(
+    prefix="/seed",
+    tags=["seed"],
+    dependencies=[Depends(require_http_seed_enabled), Depends(get_current_admin)],
+)
 
 
-@router.get("/test-vendor")
+@router.post("/test-vendor")
 async def test_vendor_creation(db: AsyncSession = Depends(get_db)):
     """Test vendor creation to debug the issue"""
     try:
@@ -62,7 +67,7 @@ async def test_vendor_creation(db: AsyncSession = Depends(get_db)):
         }
 
 
-@router.get("/test-product")
+@router.post("/test-product")
 async def test_product_creation(db: AsyncSession = Depends(get_db)):
     """Test product creation to debug the issue"""
     try:

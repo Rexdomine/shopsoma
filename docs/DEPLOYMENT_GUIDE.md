@@ -107,10 +107,12 @@ alembic upgrade head
 ```
 
 ### Seed Database
+HTTP fixture operations are disabled by default. For an approved staging reseed, temporarily set `ENABLE_HTTP_SEED_ENDPOINTS=true` on the staging API and supply a staging admin access token in `SHOPSOMA_STAGING_ADMIN_TOKEN`. Return the flag to `false` after the operation. Production cannot enable these endpoints.
+
 ```bash
 # Reset and seed staging database
-curl -X DELETE https://shopsoma-staging-api.onrender.com/api/v1/seed/reset
-curl -X POST https://shopsoma-staging-api.onrender.com/api/v1/seed/initialize
+curl -fS -H "Authorization: Bearer ${SHOPSOMA_STAGING_ADMIN_TOKEN:?}" -X DELETE https://shopsoma-staging-api.onrender.com/api/v1/seed/reset
+curl -fS -H "Authorization: Bearer ${SHOPSOMA_STAGING_ADMIN_TOKEN:?}" -X POST https://shopsoma-staging-api.onrender.com/api/v1/seed/initialize
 
 # Response: {"status":"success","message":"Created 5 products with variants",...}
 ```

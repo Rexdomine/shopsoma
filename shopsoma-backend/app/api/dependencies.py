@@ -9,6 +9,7 @@ from sqlalchemy import select
 from uuid import UUID
 
 from app.core.database import get_db
+from app.core.config import settings
 from app.core.security import decode_token
 from app.models.user import User, UserRole
 from app.models.vendor import Vendor
@@ -196,6 +197,15 @@ async def get_current_admin(
 
 # Alias for consistency with naming conventions
 require_admin = get_current_admin
+
+
+def require_http_seed_enabled() -> None:
+    """Allow explicitly enabled fixture operations only outside production."""
+    if (
+        not settings.ENABLE_HTTP_SEED_ENDPOINTS
+        or settings.ENVIRONMENT.strip().lower() not in {"development", "test", "staging"}
+    ):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
 
 
 async def get_optional_user(

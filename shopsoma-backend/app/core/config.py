@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     DEBUG: bool = True
     LOG_LEVEL: str = "INFO"
     API_V1_STR: str = "/api/v1"
+    ENABLE_HTTP_SEED_ENDPOINTS: bool = False
 
     # Security Settings
     SECRET_KEY: str
