@@ -123,7 +123,7 @@ async def signup(
         vendor_profile = Vendor(
             user_id=new_user.id,
             business_name=user_data.full_name,  # Use full_name as business_name initially
-            approved=True,  # Auto-approve for demo
+            approved=False,  # Only an admin can approve a vendor
             commission_rate=default_commission_rate
         )
         db.add(vendor_profile)
@@ -325,8 +325,11 @@ async def guest_checkout(
     existing_user = result.scalar_one_or_none()
 
     if existing_user:
-        # If user exists, return them (they can proceed with checkout)
-        return existing_user
+        # Never return the stored profile: the caller has not proved they own it.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An account with this email already exists"
+        )
 
     # Create guest user (no password)
     guest_user = User(
