@@ -84,12 +84,35 @@ def upgrade():
         ALTER TABLE stored_value_entries ADD CONSTRAINT fk_value_refund_allocation FOREIGN KEY(allocation_id) REFERENCES stored_value_allocations (id);
         CREATE FUNCTION reject_stored_value_mutation() RETURNS trigger
         LANGUAGE plpgsql AS $$ BEGIN
-        IF TG_TABLE_NAME = 'stored_values' AND TG_OP = 'UPDATE'
-           AND OLD.owner_id IS NULL AND NEW.owner_id IS NOT NULL AND NEW.claimed_at IS NOT NULL
-           AND (to_jsonb(NEW) - 'owner_id' - 'claimed_at') = (to_jsonb(OLD) - 'owner_id' - 'claimed_at') THEN
-            RETURN NEW;
+        IF TG_TABLE_NAME = 'stored_values' AND TG_OP = 'UPDATE' THEN
+            IF OLD.owner_id IS NULL AND NEW.owner_id IS NOT NULL AND NEW.claimed_at IS NOT NULL
+               AND (to_jsonb(NEW) - 'owner_id' - 'claimed_at') = (to_jsonb(OLD) - 'owner_id' - 'claimed_at') THEN
+                RETURN NEW;
+            END IF;
         END IF;
         RAISE EXCEPTION 'Stored value history is immutable'; END $$;
+        CREATE FUNCTION validate_stored_value_reference() RETURNS trigger
+        LANGUAGE plpgsql AS $$ BEGIN
+            IF NEW.operation IN ('capture', 'release') AND NOT EXISTS (
+                SELECT 1 FROM stored_value_entries h
+                WHERE h.id = NEW.parent_id AND h.operation = 'hold'
+                  AND h.order_id = NEW.order_id AND h.amount = NEW.amount
+            ) THEN
+                RAISE EXCEPTION 'Invalid stored value hold';
+            END IF;
+            IF NEW.operation = 'refund' AND NOT EXISTS (
+                SELECT 1 FROM stored_value_allocations a
+                JOIN stored_value_entries c ON c.id = a.capture_id
+                WHERE a.id = NEW.allocation_id AND c.operation = 'capture'
+                  AND a.capture_id = NEW.parent_id AND a.order_id = NEW.order_id
+                  AND a.source_amount = NEW.amount
+            ) THEN
+                RAISE EXCEPTION 'Invalid stored value refund';
+            END IF;
+            RETURN NEW;
+        END $$;
+        CREATE TRIGGER validate_value_reference BEFORE INSERT ON stored_value_entries
+        FOR EACH ROW EXECUTE FUNCTION validate_stored_value_reference();
     """)
     for table in ("stored_values", "stored_value_entries", "stored_value_allocations"):
         op.execute(f"""
@@ -109,4 +132,5 @@ def downgrade():
         ALTER TABLE stored_value_entries DROP CONSTRAINT fk_value_refund_allocation;
         DROP TABLE stored_value_allocations, stored_value_entries, stored_values;
         DROP FUNCTION reject_stored_value_mutation();
+        DROP FUNCTION validate_stored_value_reference();
     """)

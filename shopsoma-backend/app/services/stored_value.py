@@ -211,9 +211,17 @@ async def hold(
     fields = {"operation": "hold", "amount": amount, "order_id": order_id}
     existing = await _replay(db, value_id, key, **fields)
     if existing:
+        if await db.scalar(
+            select(ValueEntry.id).where(
+                ValueEntry.parent_id == existing.id,
+                ValueEntry.operation.in_(("capture", "release")),
+            )
+        ):
+            raise ValueConflict("Hold already closed")
         return existing
+    # A declined charge leaves the order FAILED while the customer retries payment.
     if (
-        order.payment_status != PaymentStatus.PENDING
+        order.payment_status not in (PaymentStatus.PENDING, PaymentStatus.FAILED)
         or order.cancelled_at
         or await db.scalar(
             select(ValueAllocation.id)
@@ -248,8 +256,8 @@ async def _close(db, owner_id, hold_id, key, operation, *, entry_id=None):
         return existing
     if await db.scalar(select(ValueEntry.id).where(ValueEntry.parent_id == hold_id)):
         raise ValueConflict("Hold already closed")
-    if operation == "capture":
-        _spendable(value)
+    # Capture honours a hold placed before expiry, since the customer may already be
+    # charged for the remainder. expire() cannot run while the hold is open.
     return await _append(db, value.id, key, id=entry_id, **fields)
 
 
@@ -344,22 +352,73 @@ async def settle(
         .with_for_update()
         .execution_options(populate_existing=True)
     )
-    if (
-        not order
-        or order.cancelled_at
-        or order.payment_status not in (PaymentStatus.PAID, PaymentStatus.PENDING)
-    ):
+    if not order:
         raise ValueConflict("Order unavailable")
     if not tenders or len({t.hold_id for t in tenders}) != len(tenders):
         raise ValueConflict("Expected distinct holds")
     parts = sorted(components, key=lambda c: (str(c.item_id), c.kind))
     if len({(c.kind, c.item_id) for c in parts}) != len(parts):
         raise ValueConflict("Duplicate component")
+    for part in parts:
+        _amount(part.amount)
+    previous = list(
+        await db.scalars(
+            select(ValueAllocation).where(ValueAllocation.order_id == order_id)
+        )
+    )
+    if previous:
+        captures = {
+            r.id: (r.parent_id, r.key)
+            for r in await db.scalars(
+                select(ValueEntry).where(
+                    ValueEntry.order_id == order_id, ValueEntry.operation == "capture"
+                )
+            )
+        }
+        if (
+            set(captures.values())
+            != {
+                (t.hold_id, f"capture:{position}:{t.hold_id}")
+                for position, t in enumerate(tenders)
+            }
+            or any(a.payment_id and a.payment_id != payment_id for a in previous)
+            or bool(payment_id) != any(a.payment_id for a in previous)
+        ):
+            raise ValueConflict("Conflicting settlement")
+        quotes = {
+            t.hold_id: (
+                (t.quote.rate, t.quote.approval, t.quote.quoted_at)
+                if t.quote
+                else (None, None, None)
+            )
+            for t in tenders
+        }
+        amounts = {}
+        for allocation in previous:
+            if allocation.capture_id:
+                hold_id, _ = captures[allocation.capture_id]
+                if quotes[hold_id] != (
+                    allocation.fx_rate,
+                    allocation.fx_approval,
+                    allocation.quoted_at,
+                ):
+                    raise ValueConflict("Conflicting quote")
+            component = (allocation.component, allocation.item_id)
+            amounts[component] = amounts.get(component, 0) + allocation.checkout_amount
+        if {(c.kind, c.item_id): c.amount for c in parts} != amounts:
+            raise ValueConflict("Conflicting components")
+        return previous
+    if order.cancelled_at or order.payment_status not in (
+        PaymentStatus.PENDING,
+        PaymentStatus.FAILED,
+    ):
+        raise ValueConflict("Order already paid or unavailable")
     items = list(
         await db.scalars(
             select(OrderItem)
             .where(OrderItem.order_id == order_id)
             .order_by(OrderItem.id)
+            .execution_options(populate_existing=True)
         )
     )
     prices = [int(item.subtotal * 100) for item in items]
@@ -393,8 +452,6 @@ async def settle(
         k: v for k, v in expected.items() if v
     }:
         raise ValueConflict("Components do not reconcile")
-    for part in parts:
-        _amount(part.amount)
     reservations = [await db.get(ValueEntry, t.hold_id) for t in tenders]
     if any(
         not r or r.operation != "hold" or r.order_id != order_id for r in reservations
@@ -409,50 +466,6 @@ async def settle(
         or sum(v.kind == "gift" for v in values.values()) > 5
     ):
         raise ValueConflict("Duplicate instrument or gift card limit exceeded")
-    previous = list(
-        await db.scalars(
-            select(ValueAllocation).where(ValueAllocation.order_id == order_id)
-        )
-    )
-    if previous:
-        captures = {
-            r.id: r.parent_id
-            for r in await db.scalars(
-                select(ValueEntry).where(
-                    ValueEntry.order_id == order_id, ValueEntry.operation == "capture"
-                )
-            )
-        }
-        if (
-            set(captures.values()) != {t.hold_id for t in tenders}
-            or any(a.payment_id and a.payment_id != payment_id for a in previous)
-            or bool(payment_id) != any(a.payment_id for a in previous)
-        ):
-            raise ValueConflict("Conflicting settlement")
-        for t in tenders:
-            for a in previous:
-                if captures.get(a.capture_id) == t.hold_id and (
-                    a.fx_rate,
-                    a.fx_approval,
-                    a.quoted_at,
-                ) != (
-                    (t.quote.rate, t.quote.approval, t.quote.quoted_at)
-                    if t.quote
-                    else (None, None, None)
-                ):
-                    raise ValueConflict("Conflicting quote")
-        if {(c.kind, c.item_id): c.amount for c in parts} != {
-            (a.component, a.item_id): sum(
-                b.checkout_amount
-                for b in previous
-                if (b.component, b.item_id) == (a.component, a.item_id)
-            )
-            for a in previous
-        }:
-            raise ValueConflict("Conflicting components")
-        return previous
-    if order.payment_status != PaymentStatus.PENDING:
-        raise ValueConflict("Order already paid")
     closing = aliased(ValueEntry)
     open_holds = await db.scalars(
         select(ValueEntry.id)
@@ -512,8 +525,23 @@ async def settle(
             fx_approval=quote.approval if quote else None,
             quoted_at=quote.quoted_at if quote else None,
         )
+    # A completed charge may exist before the order's paid transition.
+    payments = list(
+        await db.scalars(
+            select(Payment)
+            .where(
+                Payment.order_id == order_id,
+                Payment.status.in_(
+                    (TransactionStatus.COMPLETED, TransactionStatus.REFUNDED)
+                ),
+            )
+            .execution_options(populate_existing=True)
+        )
+    )
+    if [p.id for p in payments] != ([payment_id] if payment_id else []):
+        raise ValueConflict("Unexpected external payment")
     if payment_id:
-        payment = await db.get(Payment, payment_id, populate_existing=True)
+        payment = payments[0]
         if (
             not payment
             or payment.order_id != order_id
@@ -527,12 +555,12 @@ async def settle(
         raise ValueConflict("Unfunded order")
     # A rejected second hold must roll back the first even if the caller catches the error.
     async with db.begin_nested():
-        for reservation, capture_id in captures:
+        for position, (reservation, capture_id) in enumerate(captures):
             await _close(
                 db,
                 owner_id,
                 reservation.id,
-                f"capture:{reservation.id}",
+                f"capture:{position}:{reservation.id}",
                 "capture",
                 entry_id=capture_id,
             )

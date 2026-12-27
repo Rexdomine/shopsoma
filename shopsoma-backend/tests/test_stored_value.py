@@ -112,6 +112,19 @@ async def test_racing_holds_and_release(db_session, checkout):
     held = next(x for x in results if isinstance(x, ValueEntry))
     assert (await reserve(held.key)).id == held.id
     assert (await ledger.balance(db_session, card.id)).available == 20
+    with pytest.raises(DBAPIError, match="Invalid stored value hold"):
+        async with db_session.begin_nested():
+            db_session.add(
+                ValueEntry(
+                    value_id=card.id,
+                    order_id=order,
+                    parent_id=held.id,
+                    amount=held.amount - 1,
+                    operation="capture",
+                    key="bad-capture",
+                )
+            )
+            await db_session.flush()
     with pytest.raises(ledger.ValueConflict):
         await ledger.release(
             db_session, owner_id=uuid4(), hold_id=held.id, key="release"
@@ -119,6 +132,16 @@ async def test_racing_holds_and_release(db_session, checkout):
     for _ in range(2):
         await ledger.release(db_session, owner_id=owner, hold_id=held.id, key="release")
     assert (await ledger.balance(db_session, card.id)).available == 100
+    # A retried reservation must not report released funds as still held.
+    with pytest.raises(ledger.ValueConflict, match="Hold already closed"):
+        await ledger.hold(
+            db_session,
+            owner_id=owner,
+            value_id=card.id,
+            order_id=order,
+            key=held.key,
+            amount=80,
+        )
 
 
 async def test_split_fx_and_refund(db_session, checkout):
@@ -181,11 +204,62 @@ async def test_split_fx_and_refund(db_session, checkout):
             db_session, owner_id=owner, allocation_id=gift.id, key="return:2"
         )
     assert (await ledger.liabilities(db_session))["USD"].outstanding == 2500
-    with pytest.raises(DBAPIError):
+    for status, cancelled_at in (
+        (PaymentStatus.REFUNDED, None),
+        (PaymentStatus.PAID, datetime.now(UTC)),
+    ):
+        order_record.payment_status = status
+        order_record.cancelled_at = cancelled_at
+        await db_session.flush()
+        assert {a.id for a in await ledger.settle(db_session, **args)} == {
+            a.id for a in rows
+        }
+        with pytest.raises(ledger.ValueConflict, match="Conflicting settlement"):
+            await ledger.settle(db_session, **{**args, "payment_id": None})
+        assert (await ledger.liabilities(db_session))["USD"].outstanding == 2500
+    with pytest.raises(DBAPIError, match="Stored value history is immutable"):
         async with db_session.begin_nested():
             await db_session.execute(
                 update(ValueEntry).where(ValueEntry.id == held.id).values(amount=1)
             )
+
+
+async def test_concurrent_settlement_replays_once(db_session, checkout):
+    owner, order, item = checkout
+    card = await ledger.issue(
+        db_session,
+        owner_id=owner,
+        source="concurrent",
+        kind="gift",
+        currency="NGN",
+        amount=2500000,
+    )
+    hold = await ledger.hold(
+        db_session,
+        owner_id=owner,
+        value_id=card.id,
+        order_id=order,
+        key="hold",
+        amount=2500000,
+    )
+    await db_session.commit()
+
+    async def settle():
+        async with TestSessionLocal.begin() as session:
+            rows = await ledger.settle(
+                session,
+                owner_id=owner,
+                order_id=order,
+                components=[ledger.Component("item", 2500000, item)],
+                tenders=[ledger.Tender(hold.id)],
+            )
+            return [row.id for row in rows]
+
+    first, second = await asyncio.gather(settle(), settle())
+    assert first == second
+    assert await ledger.balance(db_session, card.id) == ledger.Balance(
+        issued=2500000, redeemed=2500000
+    )
 
 
 async def test_full_coverage_and_partial_return(db_session, checkout):
@@ -226,7 +300,23 @@ async def test_full_coverage_and_partial_return(db_session, checkout):
     with pytest.raises(ledger.ValueConflict):
         await ledger.settle(db_session, **{**args, "tenders": tenders[:1]})
     assert (await ledger.liabilities(db_session))["NGN"].held == 3000000
+    payment = Payment(
+        order_id=order_id,
+        payment_gateway=PaymentGateway.PAYSTACK,
+        currency="NGN",
+        amount=30000,
+        status=TransactionStatus.COMPLETED,
+    )
+    db_session.add(payment)
+    await db_session.flush()
+    with pytest.raises(ledger.ValueConflict, match="Unexpected external payment"):
+        await ledger.settle(db_session, **args)
+    assert (await ledger.liabilities(db_session))["NGN"].held == 3000000
+    payment.status = TransactionStatus.FAILED
+    await db_session.flush()
     rows = await ledger.settle(db_session, **args)
+    with pytest.raises(ledger.ValueConflict, match="Conflicting settlement"):
+        await ledger.settle(db_session, **{**args, "tenders": tenders[::-1]})
     assert len(rows) == 4
     for row in rows:
         if row.item_id == item:
@@ -273,6 +363,64 @@ async def test_promotion_expiry(db_session, checkout, monkeypatch):
     for _ in range(2):
         await ledger.expire(db_session, owner_id=owner, value_id=promo.id, key="expire")
     assert (await ledger.balance(db_session, promo.id)).outstanding == 0
+
+
+@pytest.mark.parametrize("kind", ["gift", "promotion"])
+async def test_verified_retry_settles_reserved_value(
+    db_session, checkout, monkeypatch, kind
+):
+    """A declined first charge or a grant expiring mid-payment must not strand a charge."""
+    owner, order_id, item = checkout
+    order = await db_session.get(Order, order_id)
+    order.payment_status = PaymentStatus.FAILED
+    expiry = datetime.now(UTC) + timedelta(minutes=5) if kind == "promotion" else None
+    value = await ledger.issue(
+        db_session,
+        owner_id=owner,
+        source=kind,
+        kind=kind,
+        currency="NGN",
+        amount=1000000,
+        expires_at=expiry,
+    )
+    hold = await ledger.hold(
+        db_session,
+        owner_id=owner,
+        value_id=value.id,
+        order_id=order_id,
+        key="hold",
+        amount=1000000,
+    )
+    payment = Payment(
+        order_id=order_id,
+        payment_gateway=PaymentGateway.PAYSTACK,
+        currency="NGN",
+        amount=15000,
+        status=TransactionStatus.COMPLETED,
+    )
+    db_session.add(payment)
+    await db_session.flush()
+    if expiry:
+
+        class Later(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return expiry + timedelta(minutes=1)
+
+        monkeypatch.setattr(ledger, "datetime", Later)
+        with pytest.raises(ledger.ValueConflict, match="Release outstanding holds"):
+            await ledger.expire(
+                db_session, owner_id=owner, value_id=value.id, key="expire"
+            )
+    await ledger.settle(
+        db_session,
+        owner_id=owner,
+        order_id=order_id,
+        components=[ledger.Component("item", 2500000, item)],
+        tenders=[ledger.Tender(hold.id)],
+        payment_id=payment.id,
+    )
+    assert (await ledger.balance(db_session, value.id)).outstanding == 0
 
 
 def test_rounding_and_stale_rate():

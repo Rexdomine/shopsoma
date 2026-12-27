@@ -134,6 +134,41 @@ class ValueAllocation(Base):
 
 
 # Metadata-created test databases enforce the same append-only policy as Alembic.
+event.listen(
+    ValueAllocation.__table__,
+    "after_create",
+    DDL("""
+        CREATE OR REPLACE FUNCTION validate_stored_value_reference() RETURNS trigger
+        LANGUAGE plpgsql AS $$ BEGIN
+            IF NEW.operation IN ('capture', 'release') AND NOT EXISTS (
+                SELECT 1 FROM stored_value_entries h
+                WHERE h.id = NEW.parent_id AND h.operation = 'hold'
+                  AND h.order_id = NEW.order_id AND h.amount = NEW.amount
+            ) THEN
+                RAISE EXCEPTION 'Invalid stored value hold';
+            END IF;
+            IF NEW.operation = 'refund' AND NOT EXISTS (
+                SELECT 1 FROM stored_value_allocations a
+                JOIN stored_value_entries c ON c.id = a.capture_id
+                WHERE a.id = NEW.allocation_id AND c.operation = 'capture'
+                  AND a.capture_id = NEW.parent_id AND a.order_id = NEW.order_id
+                  AND a.source_amount = NEW.amount
+            ) THEN
+                RAISE EXCEPTION 'Invalid stored value refund';
+            END IF;
+            RETURN NEW;
+        END $$;
+        CREATE TRIGGER validate_value_reference BEFORE INSERT ON stored_value_entries
+        FOR EACH ROW EXECUTE FUNCTION validate_stored_value_reference()
+    """).execute_if(dialect="postgresql"),
+)
+event.listen(
+    ValueEntry.__table__,
+    "after_drop",
+    DDL("DROP FUNCTION IF EXISTS validate_stored_value_reference()").execute_if(
+        dialect="postgresql"
+    ),
+)
 for table in (StoredValue.__table__, ValueEntry.__table__, ValueAllocation.__table__):
     event.listen(
         table,
@@ -141,10 +176,11 @@ for table in (StoredValue.__table__, ValueEntry.__table__, ValueAllocation.__tab
         DDL("""
         CREATE OR REPLACE FUNCTION reject_stored_value_mutation() RETURNS trigger
         LANGUAGE plpgsql AS $$ BEGIN
-        IF TG_TABLE_NAME = 'stored_values' AND TG_OP = 'UPDATE'
-           AND OLD.owner_id IS NULL AND NEW.owner_id IS NOT NULL AND NEW.claimed_at IS NOT NULL
-           AND (to_jsonb(NEW) - 'owner_id' - 'claimed_at') = (to_jsonb(OLD) - 'owner_id' - 'claimed_at') THEN
-            RETURN NEW;
+        IF TG_TABLE_NAME = 'stored_values' AND TG_OP = 'UPDATE' THEN
+            IF OLD.owner_id IS NULL AND NEW.owner_id IS NOT NULL AND NEW.claimed_at IS NOT NULL
+               AND (to_jsonb(NEW) - 'owner_id' - 'claimed_at') = (to_jsonb(OLD) - 'owner_id' - 'claimed_at') THEN
+                RETURN NEW;
+            END IF;
         END IF;
         RAISE EXCEPTION 'Stored value history is immutable'; END $$;
         CREATE TRIGGER immutable_history BEFORE UPDATE OR DELETE ON %(table)s
