@@ -9,6 +9,7 @@ from app.models.address import Address
 from app.models.cart import CartItem, Coupon
 from app.models.order import Order, OrderItem
 from app.models.payment import Payment, Payout
+from app.models.stored_value import StoredValue, ValueEntry, ValueAllocation
 from app.models.review import Review
 from app.models.returns import Return
 from app.models.audit_log import AuditLog
@@ -125,6 +126,9 @@ __all__ = [
     "Order",
     "OrderItem",
     "Payment",
+    "StoredValue",
+    "ValueEntry",
+    "ValueAllocation",
     "Payout",
     "Review",
     "Return",
