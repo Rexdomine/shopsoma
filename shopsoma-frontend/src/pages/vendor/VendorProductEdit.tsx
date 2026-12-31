@@ -1,6 +1,6 @@
 import { useEffect, useState, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { ArrowLeft, Save, Loader2, Trash2, Upload, Image as ImageIcon, ShieldAlert, Star } from 'lucide-react';
+import { ArrowLeft, Save, Loader2, Trash2, Upload, Image as ImageIcon, Star } from 'lucide-react';
 import VendorSidebar from '../../components/vendor/VendorSidebar';
 import { ROUTES } from '../../config/constants';
 import { productService } from '../../services/productService';
@@ -100,16 +100,17 @@ export default function VendorProductEdit() {
     }
   }, [madeToOrder]);
 
-  const isApproved = product?.moderation_status === 'approved';
+  const imageBusy = isUploadingImage || !!deletingImageId || !!settingPrimaryId || saving;
 
   const handleSetPrimary = async (imageId: string) => {
-    if (!id || isApproved || settingPrimaryId) return;
+    if (!id || imageBusy) return;
     try {
       setSettingPrimaryId(imageId);
       await productService.setPrimaryProductImage(id, imageId);
       setImages((prev) =>
-        prev.map((img) => ({
+        [...prev.filter(img => img.id === imageId), ...prev.filter(img => img.id !== imageId)].map((img, index) => ({
           ...img,
+          display_order: index,
           is_primary: img.id === imageId,
         }))
       );
@@ -123,7 +124,7 @@ export default function VendorProductEdit() {
   };
 
   const handleDeleteImage = async (imageId: string) => {
-    if (!id || isApproved) return;
+    if (!id || imageBusy || !window.confirm('Delete this photo? Image changes are saved immediately and the listing will go back for review.')) return;
     try {
       setDeletingImageId(imageId);
       await productService.deleteProductImage(id, imageId);
@@ -131,7 +132,7 @@ export default function VendorProductEdit() {
         const remaining = prev.filter((img) => img.id !== imageId);
         const hadPrimary = prev.some((img) => img.id === imageId && img.is_primary);
         if (hadPrimary && remaining.length > 0 && !remaining.some((img) => img.is_primary)) {
-          return remaining.map((img, idx) => ({ ...img, is_primary: idx === 0 }));
+          return remaining.map((img, idx) => ({ ...img, display_order: idx, is_primary: idx === 0 }));
         }
         return remaining;
       });
@@ -144,21 +145,22 @@ export default function VendorProductEdit() {
     }
   };
 
-  const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>, replace?: ProductImage) => {
     const files = e.target.files;
-    if (!files || files.length === 0 || !id || isApproved) return;
+    if (!files || files.length === 0 || !id || imageBusy) return;
+    const input = e.target;
 
     const allowedTypes = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
     const invalidFiles = Array.from(files).filter((file) => !allowedTypes.includes(file.type));
     if (invalidFiles.length > 0) {
       warning('Please upload JPG, PNG, WebP, or GIF images only.');
-      if (fileInputRef.current) fileInputRef.current.value = '';
+      input.value = '';
       return;
     }
 
     if (images.length + files.length > 10) {
       warning('A maximum of 10 images are allowed per product.');
-      if (fileInputRef.current) fileInputRef.current.value = '';
+      input.value = '';
       return;
     }
 
@@ -171,18 +173,27 @@ export default function VendorProductEdit() {
           image_url: uploadRes.original,
           thumbnail_url: uploadRes.thumbnail || uploadRes.original,
           storage_keys: uploadRes.storage_keys,
-          display_order: images.length + i,
-          is_primary: images.length === 0 && i === 0,
+          display_order: replace?.display_order ?? Math.max(-1, ...images.map(img => img.display_order)) + 1 + i,
+          is_primary: replace ? replace.is_primary : images.length === 0 && i === 0,
         });
-        setImages((prev) => [...prev, newImage]);
+        setImages((prev) => [...prev.map(img => newImage.is_primary ? { ...img, is_primary: false } : img), newImage]);
+        if (replace) {
+          try {
+            await productService.deleteProductImage(id, replace.id);
+          } catch {
+            warning('The new photo was saved, but the old photo could not be removed. Refresh the page and check both photos before deleting the old one.');
+            return;
+          }
+          setImages(prev => prev.filter(img => img.id !== replace.id).sort((a, b) => a.display_order - b.display_order));
+        }
       }
-      success('Image(s) uploaded successfully');
+      success(replace ? 'Photo replaced' : 'Image(s) uploaded successfully');
     } catch (err: any) {
       console.error('Failed to upload image', err);
       error(err.response?.data?.detail || 'Failed to upload image', 'Upload Failed');
     } finally {
       setIsUploadingImage(false);
-      if (fileInputRef.current) fileInputRef.current.value = '';
+      input.value = '';
     }
   };
 
@@ -511,7 +522,7 @@ export default function VendorProductEdit() {
                 {/* Info Note */}
                 <div className="bg-blue-50 border border-blue-200 rounded-lg p-4">
                   <p className="text-sm text-blue-800">
-                    <strong>Note:</strong> Product images can be deleted and reuploaded before the admin accepts your product. For variations or category changes, please contact support.
+                    <strong>Note:</strong> For variations or category changes, please contact support.
                   </p>
                 </div>
               </div>
@@ -551,80 +562,69 @@ export default function VendorProductEdit() {
 
             {/* Product Images Card */}
             <div className="bg-white rounded-xl border border-gray-200 shadow-sm overflow-hidden mt-6">
-              <div className="px-6 py-4 border-b border-gray-200 flex items-center justify-between">
+              <div className="px-6 py-4 border-b border-gray-200 flex flex-wrap gap-3 items-center justify-between">
                 <div>
                   <h2 className="text-lg font-semibold text-gray-900">Product Images</h2>
                   <p className="text-xs text-gray-500 mt-0.5">
-                    {isApproved
-                      ? 'Product approved by administrator. Images are locked.'
-                      : 'Designers can choose a primary image, delete, and upload images before admin accepts the product.'}
+                    Image changes save immediately. Approved listings will be hidden from shoppers until reviewed again.
                   </p>
                 </div>
-                {!isApproved && (
-                  <div>
-                    <input
-                      ref={fileInputRef}
-                      type="file"
-                      accept="image/jpeg,image/png,image/webp,image/gif"
-                      multiple
-                      className="hidden"
-                      onChange={handleImageUpload}
-                      disabled={isUploadingImage || images.length >= 10}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => fileInputRef.current?.click()}
-                      disabled={isUploadingImage || images.length >= 10}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-[#105E53] rounded-lg hover:bg-[#0c4c45] transition disabled:opacity-50 disabled:cursor-not-allowed"
-                    >
-                      {isUploadingImage ? (
-                        <>
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          Uploading...
-                        </>
-                      ) : (
-                        <>
-                          <Upload className="h-3.5 w-3.5" />
-                          Upload Images
-                        </>
-                      )}
-                    </button>
-                  </div>
-                )}
+                <div>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp,image/gif"
+                    multiple
+                    className="hidden"
+                    onChange={e => handleImageUpload(e)}
+                    disabled={imageBusy || images.length >= 10}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={imageBusy || images.length >= 10}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-[#105E53] rounded-lg hover:bg-[#0c4c45] transition disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    {isUploadingImage ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        Uploading...
+                      </>
+                    ) : (
+                      <>
+                        <Upload className="h-3.5 w-3.5" />
+                        Upload Images
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
 
               <div className="p-6">
-                {isApproved && (
-                  <div className="mb-4 bg-amber-50 border border-amber-200 rounded-lg p-3.5 flex items-start gap-2.5">
-                    <ShieldAlert className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
-                    <p className="text-xs text-amber-800">
-                      <strong>Images are locked:</strong> This product has already been approved by the admin. Images cannot be modified after approval. If you need to make changes, please contact support.
-                    </p>
-                  </div>
+                {images.length >= 10 && (
+                  <p className="mb-4 text-sm text-gray-600">You have 10 images. Delete one to make room for a new photo.</p>
                 )}
 
                 {images.length > 0 ? (
                   <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4">
                     {images.map((img, index) => {
                       const isPrimary = Boolean(img.is_primary);
+                      const linked = product.variations?.some(variation =>
+                        variation.images?.some(url => normalizeProductImageUrl(url) === normalizeProductImageUrl(img.image_url))
+                      );
                       return (
                         <div
                           key={img.id || index}
-                          onClick={() => {
-                            if (!isApproved && !isPrimary && img.id) {
-                              handleSetPrimary(img.id);
-                            }
-                          }}
-                          className={`group relative aspect-square rounded-lg overflow-hidden border bg-gray-50 transition ${
+                          className={`relative rounded-lg overflow-hidden border bg-gray-50 ${
                             isPrimary
                               ? 'border-[#105E53] ring-2 ring-[#105E53] shadow-sm'
-                              : 'border-gray-200 hover:border-gray-300 cursor-pointer'
+                              : 'border-gray-200'
                           }`}
                         >
                           <img
                             src={normalizeProductImageUrl(img.thumbnail_url || img.image_url)}
                             alt={`Product ${index + 1}`}
-                            className="w-full h-full object-cover transition duration-300 group-hover:scale-105"
+                            className="w-full aspect-square object-cover"
                           />
                           {isPrimary && (
                             <span className="absolute top-2 left-2 z-10 inline-flex items-center gap-1 rounded-full bg-[#105E53] px-2.5 py-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-white shadow-sm">
@@ -632,46 +632,54 @@ export default function VendorProductEdit() {
                               Primary
                             </span>
                           )}
-                          {!isApproved && (
-                            <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-2 z-10">
-                              {!isPrimary && (
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleSetPrimary(img.id);
-                                  }}
-                                  disabled={settingPrimaryId === img.id || deletingImageId === img.id}
-                                  className="px-2.5 py-1.5 bg-white text-gray-800 text-xs font-medium rounded-lg shadow-md hover:bg-gray-100 transition flex items-center gap-1.5 disabled:opacity-50"
-                                  title="Set as primary image"
-                                  aria-label="Set as primary image"
-                                >
-                                  {settingPrimaryId === img.id ? (
-                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                  ) : (
-                                    <Star className="h-3.5 w-3.5 text-amber-500 fill-amber-500" />
-                                  )}
-                                  <span>Set Primary</span>
-                                </button>
-                              )}
+                          <div className="flex flex-wrap items-center justify-center gap-2 p-2">
+                            <label className="cursor-pointer text-xs font-medium text-[#105E53] underline has-[:disabled]:opacity-50 focus-within:ring-2">
+                              Replace
+                              <input type="file" className="sr-only" aria-label={`Replace image ${index + 1}`}
+                                accept="image/jpeg,image/png,image/webp,image/gif"
+                                disabled={imageBusy || linked || images.length >= 10}
+                                onChange={e => handleImageUpload(e, img)} />
+                            </label>
+                            {!isPrimary && (
                               <button
                                 type="button"
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  handleDeleteImage(img.id);
+                                  handleSetPrimary(img.id);
                                 }}
-                                disabled={deletingImageId === img.id || settingPrimaryId === img.id}
-                                className="p-2 bg-red-600 text-white rounded-full hover:bg-red-700 transition shadow-md disabled:opacity-50"
-                                title="Delete image"
-                                aria-label="Delete image"
+                                disabled={imageBusy}
+                                className="px-2.5 py-1.5 bg-white text-gray-800 text-xs font-medium rounded-lg shadow-md hover:bg-gray-100 transition flex items-center gap-1.5 disabled:opacity-50"
+                                title="Set as primary image"
+                                aria-label="Set as primary image"
                               >
-                                {deletingImageId === img.id ? (
-                                  <Loader2 className="h-4 w-4 animate-spin" />
+                                {settingPrimaryId === img.id ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
                                 ) : (
-                                  <Trash2 className="h-4 w-4" />
+                                  <Star className="h-3.5 w-3.5 text-amber-500 fill-amber-500" />
                                 )}
+                                <span>Set Primary</span>
                               </button>
-                            </div>
+                            )}
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleDeleteImage(img.id);
+                              }}
+                              disabled={imageBusy || linked}
+                              className="p-2 bg-red-600 text-white rounded-full hover:bg-red-700 transition shadow-md disabled:opacity-50"
+                              title="Delete image"
+                              aria-label="Delete image"
+                            >
+                              {deletingImageId === img.id ? (
+                                <Loader2 className="h-4 w-4 animate-spin" />
+                              ) : (
+                                <Trash2 className="h-4 w-4" />
+                              )}
+                            </button>
+                          </div>
+                          {linked && (
+                            <p className="px-2 pb-2 text-xs text-gray-600">Remove this photo from Variations before replacing or deleting it.</p>
                           )}
                         </div>
                       );
@@ -681,11 +689,9 @@ export default function VendorProductEdit() {
                   <div className="py-8 text-center text-gray-500">
                     <ImageIcon className="h-10 w-10 mx-auto text-gray-300 mb-2" />
                     <p className="text-sm">No images uploaded for this product.</p>
-                    {!isApproved && (
-                      <p className="text-xs text-gray-400 mt-1">
-                        Click "Upload Images" above to add product pictures.
-                      </p>
-                    )}
+                    <p className="text-xs text-gray-400 mt-1">
+                      Click "Upload Images" above to add product pictures.
+                    </p>
                   </div>
                 )}
               </div>
@@ -696,14 +702,14 @@ export default function VendorProductEdit() {
               <button
                 type="button"
                 onClick={() => navigate(ROUTES.VENDOR_PRODUCTS)}
-                disabled={saving}
+                disabled={imageBusy}
                 className="px-5 py-2.5 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50 transition disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 Cancel
               </button>
               <button
                 type="submit"
-                disabled={saving}
+                disabled={imageBusy}
                 className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-medium text-white bg-[#105E53] rounded-lg hover:bg-[#0c4c45] transition disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 {saving ? (
