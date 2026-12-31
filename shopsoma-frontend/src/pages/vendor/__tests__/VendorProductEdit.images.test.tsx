@@ -19,6 +19,10 @@ vi.mock('../../../components/vendor/VendorSidebar', () => ({
   default: () => <nav data-testid="vendor-sidebar">Sidebar</nav>,
 }));
 
+vi.mock('../../../components/product/ProductVariationsManager', () => ({
+  default: () => null,
+}));
+
 vi.mock('../../../components/ui/ToastContainer', () => ({
   default: () => <div data-testid="toast-container" />,
 }));
@@ -77,6 +81,7 @@ function renderComponent(productId = 'prod-123') {
 describe('VendorProductEdit - Image Management before & after approval', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
   });
 
   it('allows image deletion and uploading when product is pending approval', async () => {
@@ -139,30 +144,54 @@ describe('VendorProductEdit - Image Management before & after approval', () => {
     });
   });
 
-  it('locks image modification when product is approved by admin', async () => {
+  it('lets vendors delete approved images after confirming and shows the review notice', async () => {
     vi.mocked(productService.getVendorProduct).mockResolvedValue({
-      ...mockProductBase,
-      moderation_status: 'approved',
+      ...mockProductBase, moderation_status: 'approved',
     } as any);
-
+    vi.mocked(productService.deleteProductImage).mockResolvedValue(undefined);
     renderComponent();
+    const buttons = await screen.findAllByRole('button', { name: /delete image/i });
+    expect(screen.getByText(/until reviewed again/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /upload images/i })).toBeEnabled();
+    vi.mocked(window.confirm).mockReturnValueOnce(false);
+    fireEvent.click(buttons[0]);
+    expect(productService.deleteProductImage).not.toHaveBeenCalled();
+    fireEvent.click(buttons[0]);
+    await waitFor(() => expect(screen.getAllByRole('button', { name: /delete image/i })).toHaveLength(1));
+    expect(productService.deleteProductImage).toHaveBeenCalledWith('prod-123', 'img-1');
+    expect(screen.getByText('Primary')).toBeInTheDocument();
+  });
 
-    // Wait for product details to load
-    await waitFor(() => {
-      expect(screen.getByDisplayValue('Handmade Silk Blouse')).toBeInTheDocument();
-    });
-
-    // Upload button should NOT be rendered
-    expect(screen.queryByRole('button', { name: /upload images/i })).not.toBeInTheDocument();
-
-    // Delete buttons should NOT be rendered
-    expect(screen.queryByRole('button', { name: /delete image/i })).not.toBeInTheDocument();
-
-    // Locked notice banner should be displayed
-    expect(screen.getAllByText(/images are locked/i).length).toBeGreaterThan(0);
-    expect(
-      screen.getByText(/This product has already been approved by the admin/i)
-    ).toBeInTheDocument();
+  it.each(['success', 'upload failed', 'delete failed'])('replaces a single approved photo safely when %s', async outcome => {
+    const original = mockProductBase.images[0];
+    vi.mocked(productService.getVendorProduct).mockResolvedValue({
+      ...mockProductBase, moderation_status: 'approved', images: [original],
+    } as any);
+    const replacement = { ...original, id: 'img-new', image_url: 'https://example.com/white.jpg', thumbnail_url: 'https://example.com/white-thumb.jpg' };
+    vi.mocked(productService.uploadImage).mockResolvedValue({
+      original: replacement.image_url, thumbnail: replacement.thumbnail_url, storage_keys: ['products/white.jpg'],
+    } as any);
+    vi.mocked(productService.addProductImage).mockResolvedValue(replacement);
+    vi.mocked(productService.deleteProductImage).mockResolvedValue(undefined);
+    if (outcome === 'upload failed') vi.mocked(productService.uploadImage).mockRejectedValueOnce(new Error('Upload failed'));
+    if (outcome === 'delete failed') vi.mocked(productService.deleteProductImage).mockRejectedValueOnce(new Error('Delete failed'));
+    renderComponent();
+    const input = await screen.findByLabelText('Replace image 1');
+    fireEvent.change(input, { target: { files: [new File(['photo'], 'white.jpg', { type: 'image/jpeg' })] } });
+    await waitFor(() => expect(screen.getByRole('button', { name: /upload images/i })).toBeEnabled());
+    if (outcome === 'upload failed') {
+      expect(productService.deleteProductImage).not.toHaveBeenCalled();
+      expect(screen.getByAltText('Product 1')).toHaveAttribute('src', original.thumbnail_url);
+      return;
+    }
+    expect(productService.addProductImage).toHaveBeenCalledWith('prod-123', expect.objectContaining({
+      is_primary: true, display_order: 0, storage_keys: ['products/white.jpg'],
+    }));
+    expect(productService.deleteProductImage).toHaveBeenCalledWith('prod-123', original.id);
+    expect(screen.getByText('Primary')).toBeInTheDocument();
+    const photos = screen.getAllByAltText(/^Product \d+$/);
+    expect(photos).toHaveLength(outcome === 'success' ? 1 : 2);
+    expect(photos.at(-1)).toHaveAttribute('src', replacement.thumbnail_url);
   });
 
   it('allows setting an image as primary when product is pending approval', async () => {
@@ -197,18 +226,26 @@ describe('VendorProductEdit - Image Management before & after approval', () => {
     });
   });
 
-  it('does not render "Set Primary" button when product is approved by admin', async () => {
+  it('protects a linked variation photo without blocking edits to other photos', async () => {
     vi.mocked(productService.getVendorProduct).mockResolvedValue({
-      ...mockProductBase,
-      moderation_status: 'approved',
+      ...mockProductBase, product_type: 'variable', moderation_status: 'approved',
+      variations: [{ title: 'Green', images: [mockProductBase.images[0].image_url], size_stocks: [] }],
     } as any);
-
     renderComponent();
+    expect(await screen.findByLabelText('Replace image 1')).toBeDisabled();
+    expect(screen.getByLabelText('Replace image 2')).toBeEnabled();
+    const buttons = screen.getAllByRole('button', { name: /delete image/i });
+    expect(buttons[0]).toBeDisabled();
+    expect(buttons[1]).toBeEnabled();
+  });
 
-    await waitFor(() => {
-      expect(screen.getByDisplayValue('Handmade Silk Blouse')).toBeInTheDocument();
-    });
-
-    expect(screen.queryByRole('button', { name: /set as primary/i })).not.toBeInTheDocument();
+  it('allows setting a primary photo on an approved product', async () => {
+    vi.mocked(productService.getVendorProduct).mockResolvedValue({
+      ...mockProductBase, moderation_status: 'approved',
+    } as any);
+    renderComponent();
+    fireEvent.click(await screen.findByRole('button', { name: /set as primary/i }));
+    await waitFor(() => expect(productService.setPrimaryProductImage).toHaveBeenCalledWith('prod-123', 'img-2'));
+    expect(screen.getByAltText('Product 1')).toHaveAttribute('src', mockProductBase.images[1].thumbnail_url);
   });
 });
